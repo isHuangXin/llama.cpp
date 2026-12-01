@@ -4,9 +4,7 @@ void llama_model_gemma3::load_arch_hparams(llama_model_loader & ml) {
     const bool found_swa = ml.get_key(LLM_KV_ATTENTION_SLIDING_WINDOW, hparams.n_swa, false);
     if (found_swa && hparams.n_swa > 0) {
         hparams.swa_type = LLAMA_SWA_TYPE_STANDARD;
-        uint32_t swa_period = 6;
-        ml.get_key_or_arr(LLM_KV_ATTENTION_SLIDING_WINDOW_PATTERN, swa_period, false);
-        hparams.set_swa_pattern(swa_period);
+        load_swa_pattern(ml, 6);
 
         ml.get_key(LLM_KV_ROPE_FREQ_BASE_SWA, hparams.rope_freq_base_train_swa, false);
     } else {
@@ -85,23 +83,21 @@ void llama_model_gemma3::load_arch_tensors(llama_model_loader &) {
 
 std::unique_ptr<llm_graph_context> llama_model_gemma3::build_arch_graph(const llm_graph_params & params) const {
     if (hparams.swa_type == LLAMA_SWA_TYPE_STANDARD) {
-        return std::make_unique<graph<true>>(*this, params);
+        return std::make_unique<graph<true>>(params);
     } else {
-        return std::make_unique<graph<false>>(*this, params);
+        return std::make_unique<graph<false>>(params);
     }
 }
 
 template <bool iswa>
-llama_model_gemma3::graph<iswa>::graph(const llama_model & model, const llm_graph_params & params) : llm_graph_context(params) {
+llama_model_gemma3::graph<iswa>::graph(const llm_graph_params & params) : llm_graph_context(params) {
     const int64_t n_embd_head = hparams.n_embd_head_k();
 
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
-    inpL = build_inp_embd(model.tok_embd);
-
     // important: do not normalize weights for raw embeddings input (i.e. encoded image embeddings)
-    inpL = ggml_scale(ctx0, inpL, ubatch.token ? sqrtf(n_embd) : 1.0f);
+    inpL = build_inp_embd(model.tok_embd, sqrtf(n_embd));
     cb(inpL, "inp_scaled", -1);
 
     // inp_pos - contains the positions
@@ -120,68 +116,64 @@ llama_model_gemma3::graph<iswa>::graph(const llama_model & model, const llm_grap
     ggml_tensor * inp_out_ids = build_inp_out_ids();
 
     for (int il = 0; il < n_layer; ++il) {
-        float freq_base_l  = 0.0f;
-        float freq_scale_l = 0.0f;
-
-        if constexpr (iswa) {
-            freq_base_l  = model.get_rope_freq_base (cparams, il);
-            freq_scale_l = model.get_rope_freq_scale(cparams, il);
-        } else {
-            freq_base_l  = freq_base;
-            freq_scale_l = freq_scale;
-        }
-
         // norm
         cur = build_norm(inpL, model.layers[il].attn_norm, NULL, LLM_NORM_RMS, il);
         cb(cur, "attn_norm", il);
 
         // self-attention
         {
-            // BitNet per-projection norms before Q/K/V
-            ggml_tensor * q_inp = cur;
-            ggml_tensor * k_inp = cur;
-            ggml_tensor * v_inp = cur;
+            ggml_tensor * Qcur;
+            ggml_tensor * Kcur;
+            ggml_tensor * Vcur;
 
-            if (model.layers[il].attn_q_norm_in) {
-                q_inp = build_norm(cur, model.layers[il].attn_q_norm_in, NULL, LLM_NORM_RMS, il);
-                cb(q_inp, "attn_q_norm_in", il);
-            }
-            if (model.layers[il].attn_k_norm_in) {
-                k_inp = build_norm(cur, model.layers[il].attn_k_norm_in, NULL, LLM_NORM_RMS, il);
-                cb(k_inp, "attn_k_norm_in", il);
-            }
-            if (model.layers[il].attn_v_norm_in) {
-                v_inp = build_norm(cur, model.layers[il].attn_v_norm_in, NULL, LLM_NORM_RMS, il);
-                cb(v_inp, "attn_v_norm_in", il);
-            }
+            if (model.layers[il].attn_q_norm_in || model.layers[il].attn_k_norm_in || model.layers[il].attn_v_norm_in) {
+                // BitNet per-projection norms before Q/K/V
+                ggml_tensor * q_inp = cur;
+                ggml_tensor * k_inp = cur;
+                ggml_tensor * v_inp = cur;
 
-            // compute Q and K and RoPE them
-            ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, q_inp, model.layers[il].wq_s);
-            cb(Qcur, "Qcur", il);
-            ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, k_inp, model.layers[il].wk_s);
-            cb(Kcur, "Kcur", il);
-            ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, v_inp, model.layers[il].wv_s);
-            cb(Vcur, "Vcur", il);
+                if (model.layers[il].attn_q_norm_in) {
+                    q_inp = build_norm(cur, model.layers[il].attn_q_norm_in, NULL, LLM_NORM_RMS, il);
+                    cb(q_inp, "attn_q_norm_in", il);
+                }
+                if (model.layers[il].attn_k_norm_in) {
+                    k_inp = build_norm(cur, model.layers[il].attn_k_norm_in, NULL, LLM_NORM_RMS, il);
+                    cb(k_inp, "attn_k_norm_in", il);
+                }
+                if (model.layers[il].attn_v_norm_in) {
+                    v_inp = build_norm(cur, model.layers[il].attn_v_norm_in, NULL, LLM_NORM_RMS, il);
+                    cb(v_inp, "attn_v_norm_in", il);
+                }
 
-            Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
-            Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
-            Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+                // compute Q and K and RoPE them
+                Qcur = build_lora_mm(model.layers[il].wq, q_inp);
+                cb(Qcur, "Qcur", il);
+                Kcur = build_lora_mm(model.layers[il].wk, k_inp);
+                cb(Kcur, "Kcur", il);
+                Vcur = build_lora_mm(model.layers[il].wv, v_inp);
+                cb(Vcur, "Vcur", il);
+
+                Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens);
+                Kcur = ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens);
+                Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
+            } else {
+                // compute Q and K and RoPE them
+                auto [q, k, v] = build_qkv(model.layers[il], cur,
+                        n_embd_head, n_head, n_head_kv, il);
+                Qcur = q;
+                Kcur = k;
+                Vcur = v;
+            }
 
             Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, NULL, LLM_NORM_RMS, il);
             cb(Qcur, "Qcur_normed", il);
 
-            Qcur = ggml_rope_ext(
-                    ctx0, Qcur, inp_pos, nullptr,
-                    n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
+            Qcur = build_rope(Qcur, inp_pos, il);
 
             Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, NULL, LLM_NORM_RMS, il);
             cb(Kcur, "Kcur_normed", il);
 
-            Kcur = ggml_rope_ext(
-                    ctx0, Kcur, inp_pos, nullptr,
-                    n_rot, rope_type, n_ctx_orig, freq_base_l, freq_scale_l,
-                    ext_factor, attn_factor, beta_fast, beta_slow);
+            Kcur = build_rope(Kcur, inp_pos, il);
 
             cb(Qcur, "Qcur", il);
             cb(Kcur, "Kcur", il);
@@ -193,7 +185,7 @@ llama_model_gemma3::graph<iswa>::graph(const llama_model & model, const llm_grap
             if (model.layers[il].attn_out_norm_in) {
                 // BitNet per-projection norm for o_proj: attention without wo, then norm + wo
                 cur = build_attn(inp_attn,
-                        NULL, NULL, NULL,
+                        NULL, NULL,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
 
                 cur = build_norm(cur, model.layers[il].attn_out_norm_in, NULL, LLM_NORM_RMS, il);
@@ -203,7 +195,7 @@ llama_model_gemma3::graph<iswa>::graph(const llama_model & model, const llm_grap
                 cb(cur, "attn_o_out", il);
             } else {
                 cur = build_attn(inp_attn,
-                        model.layers[il].wo, NULL, model.layers[il].wo_s,
+                        model.layers[il].wo, NULL,
                         Qcur, Kcur, Vcur, nullptr, nullptr, nullptr, 1.0f, il);
             }
         }
@@ -226,40 +218,49 @@ llama_model_gemma3::graph<iswa>::graph(const llama_model & model, const llm_grap
 
         // feed-forward network
         {
-            // BitNet per-projection norms for FFN
-            ggml_tensor * gate_inp = cur;
-            ggml_tensor * up_inp = cur;
+            if (model.layers[il].ffn_gate_norm_in || model.layers[il].ffn_up_norm_in || model.layers[il].ffn_down_norm_in) {
+                // BitNet per-projection norms for FFN
+                ggml_tensor * gate_inp = cur;
+                ggml_tensor * up_inp = cur;
 
-            if (model.layers[il].ffn_gate_norm_in) {
-                gate_inp = build_norm(cur, model.layers[il].ffn_gate_norm_in, NULL, LLM_NORM_RMS, il);
-                cb(gate_inp, "ffn_gate_norm_in", il);
+                if (model.layers[il].ffn_gate_norm_in) {
+                    gate_inp = build_norm(cur, model.layers[il].ffn_gate_norm_in, NULL, LLM_NORM_RMS, il);
+                    cb(gate_inp, "ffn_gate_norm_in", il);
+                }
+                if (model.layers[il].ffn_up_norm_in) {
+                    up_inp = build_norm(cur, model.layers[il].ffn_up_norm_in, NULL, LLM_NORM_RMS, il);
+                    cb(up_inp, "ffn_up_norm_in", il);
+                }
+
+                // gate and up projections (possibly with different inputs if norm_in exists)
+                ggml_tensor * ffn_gate_out = build_lora_mm(model.layers[il].ffn_gate, gate_inp);
+                cb(ffn_gate_out, "ffn_gate", il);
+                ggml_tensor * ffn_up_out = build_lora_mm(model.layers[il].ffn_up, up_inp);
+                cb(ffn_up_out, "ffn_up", il);
+
+                // GELU activation on gate
+                ffn_gate_out = ggml_gelu(ctx0, ffn_gate_out);
+                cb(ffn_gate_out, "ffn_gate_gelu", il);
+
+                // element-wise multiply
+                cur = ggml_mul(ctx0, ffn_gate_out, ffn_up_out);
+                cb(cur, "ffn_gate_up", il);
+
+                // down projection with optional norm_in
+                if (model.layers[il].ffn_down_norm_in) {
+                    cur = build_norm(cur, model.layers[il].ffn_down_norm_in, NULL, LLM_NORM_RMS, il);
+                    cb(cur, "ffn_down_norm_in", il);
+                }
+
+                cur = build_lora_mm(model.layers[il].ffn_down, cur);
+            } else {
+                cur = build_ffn(cur,
+                        model.layers[il].ffn_up,   NULL,
+                        model.layers[il].ffn_gate, NULL,
+                        model.layers[il].ffn_down, NULL,
+                        NULL,
+                        LLM_FFN_GELU, LLM_FFN_PAR, il);
             }
-            if (model.layers[il].ffn_up_norm_in) {
-                up_inp = build_norm(cur, model.layers[il].ffn_up_norm_in, NULL, LLM_NORM_RMS, il);
-                cb(up_inp, "ffn_up_norm_in", il);
-            }
-
-            // gate and up projections (possibly with different inputs if norm_in exists)
-            ggml_tensor * ffn_gate_out = build_lora_mm(model.layers[il].ffn_gate, gate_inp);
-            cb(ffn_gate_out, "ffn_gate", il);
-            ggml_tensor * ffn_up_out = build_lora_mm(model.layers[il].ffn_up, up_inp);
-            cb(ffn_up_out, "ffn_up", il);
-
-            // GELU activation on gate
-            ffn_gate_out = ggml_gelu(ctx0, ffn_gate_out);
-            cb(ffn_gate_out, "ffn_gate_gelu", il);
-
-            // element-wise multiply
-            cur = ggml_mul(ctx0, ffn_gate_out, ffn_up_out);
-            cb(cur, "ffn_gate_up", il);
-
-            // down projection with optional norm_in
-            if (model.layers[il].ffn_down_norm_in) {
-                cur = build_norm(cur, model.layers[il].ffn_down_norm_in, NULL, LLM_NORM_RMS, il);
-                cb(cur, "ffn_down_norm_in", il);
-            }
-
-            cur = build_lora_mm(model.layers[il].ffn_down, cur);
             cb(cur, "ffn_out", il);
         }
         cur = build_norm(cur,
@@ -285,7 +286,7 @@ llama_model_gemma3::graph<iswa>::graph(const llama_model & model, const llm_grap
     res->t_embd = cur;
 
     // lm_head
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    cur = build_lora_mm(model.output, cur);
 
     if (hparams.f_final_logit_softcapping) {
         cur = ggml_scale(ctx0, cur, 1.0f / hparams.f_final_logit_softcapping);
@@ -295,8 +296,6 @@ llama_model_gemma3::graph<iswa>::graph(const llama_model & model, const llm_grap
 
     cb(cur, "result_output", -1);
     res->t_logits = cur;
-
-    ggml_build_forward_expand(gf, cur);
 }
 
 template struct llama_model_gemma3::graph<false>;
