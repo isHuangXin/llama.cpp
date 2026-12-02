@@ -780,6 +780,53 @@ void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 #endif
 }
 
+#if defined(__AVX2__)
+// qs holds 2-bit codes (q + 1); v is qs shifted so the wanted code is in the low 2 bits of each byte
+static inline __m256 i2_g128_dot_32_avx2(const __m256i v, const block_q8_0 * y, const float dx, __m256 acc) {
+    const __m256i qx = _mm256_sub_epi8(_mm256_and_si256(v, _mm256_set1_epi8(3)), _mm256_set1_epi8(1));
+    const __m256i qy = _mm256_loadu_si256((const __m256i *) y->qs);
+    const __m256  d  = _mm256_set1_ps(dx * GGML_CPU_FP16_TO_FP32(y->d));
+    const __m256  p  = mul_sum_i8_pairs_float(qx, qy);
+#if defined(__FMA__)
+    return _mm256_fmadd_ps(d, p, acc);
+#else
+    return _mm256_add_ps(acc, _mm256_mul_ps(d, p));
+#endif
+}
+#endif
+
+void ggml_vec_dot_i2_g128_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+#if defined(__AVX2__)
+    assert(n % QK_I2_G128 == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_i2_g128 * GGML_RESTRICT x = vx;
+    const block_q8_0    * GGML_RESTRICT y = vy;
+    const int nb = n / QK_I2_G128;
+
+    // two accumulators to break the FMA dependency chain
+    __m256 acc0 = _mm256_setzero_ps();
+    __m256 acc1 = _mm256_setzero_ps();
+    for (int i = 0; i < nb; i++) {
+        const __m256i bits = _mm256_loadu_si256((const __m256i *) x[i].qs);
+        const float   dx   = GGML_BF16_TO_FP32((ggml_bf16_t){ x[i].d });
+        const block_q8_0 * yb = y + 4*i;
+        acc0 = i2_g128_dot_32_avx2(bits,                         yb + 0, dx, acc0);
+        acc1 = i2_g128_dot_32_avx2(_mm256_srli_epi16(bits, 2),   yb + 1, dx, acc1);
+        acc0 = i2_g128_dot_32_avx2(_mm256_srli_epi16(bits, 4),   yb + 2, dx, acc0);
+        acc1 = i2_g128_dot_32_avx2(_mm256_srli_epi16(bits, 6),   yb + 3, dx, acc1);
+    }
+
+    *s = hsum_float_8(_mm256_add_ps(acc0, acc1));
+#else
+    ggml_vec_dot_i2_g128_q8_0_generic(n, s, bs, vx, bx, vy, by, nrc);
+#endif
+}
+
 void ggml_vec_dot_q4_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     const int qk = QK8_0;
     const int nb = n / qk;

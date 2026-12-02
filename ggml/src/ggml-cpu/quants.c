@@ -31,6 +31,10 @@ void quantize_row_q2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     quantize_row_q2_0_ref(x, y, k);
 }
 
+void quantize_row_i2_g128(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
+    quantize_row_i2_g128_ref(x, y, k);
+}
+
 void quantize_row_q4_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     quantize_row_q4_0_ref(x, y, k);
 }
@@ -222,6 +226,39 @@ void ggml_vec_dot_q2_0_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         }
 
         sumf += d0 * sumi;
+    }
+
+    *s = sumf;
+}
+
+void ggml_vec_dot_i2_g128_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+    const int qk = QK_I2_G128;
+    const int nb = n / qk;
+
+    assert(n % qk == 0);
+    assert(nrc == 1);
+    UNUSED(nrc);
+    UNUSED(bx);
+    UNUSED(by);
+    UNUSED(bs);
+
+    const block_i2_g128 * GGML_RESTRICT x = vx;
+    const block_q8_0    * GGML_RESTRICT y = vy;
+
+    float sumf = 0.0f;
+
+    for (int i = 0; i < nb; i++) {
+        float sumi = 0.0f;
+        // one I2_G128 block (128 weights) maps to four Q8_0 blocks
+        for (int g = 0; g < 4; g++) {
+            const block_q8_0 * GGML_RESTRICT yb = &y[i*4 + g];
+            int sumi_block = 0;
+            for (int j = 0; j < 32; j++) {
+                sumi_block += (((x[i].qs[j] >> (2*g)) & 3) - 1) * yb->qs[j];
+            }
+            sumi += GGML_CPU_FP16_TO_FP32(yb->d) * sumi_block;
+        }
+        sumf += GGML_BF16_TO_FP32((ggml_bf16_t){ x[i].d }) * sumi;
     }
 
     *s = sumf;
