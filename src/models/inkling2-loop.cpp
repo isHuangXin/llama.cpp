@@ -14,6 +14,10 @@ void llama_model_inkling2_loop::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_LOOP_VARYING,   varying, false);
 
     n_phys = hparams.n_layer();
+    // Inkling-2-Mini: 26.07B total, ~4.9B active per token (top-8 of 128 experts, 48 visits)
+    if (n_phys == 24 && hparams.n_embd == 2304 && hparams.n_expert == 128) {
+        type = LLM_TYPE_26B_A5B;
+    }
     const uint32_t block = hparams.attn_res_block_size;
     // a fixed loop needs at least 2 passes, a variable loop at least 1
     if (n_passes < (varying ? 1u : 2u) || !gate_rank || !core_start || core_start >= core_end || core_end > (uint32_t) n_phys ||

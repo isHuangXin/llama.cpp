@@ -4925,6 +4925,322 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
     }
 };
 
+// ===================== I2_G128: ternary, group 128, bf16 scale =====================
+// Repacked block: 8 rows x 128 K (same size as 8 block_i2_g128). The 256 qs bytes are 8 vectors of
+// 32 bytes; in vector p, bytes [4r, 4r+3] belong to row r, and byte i, bits [2s, 2s+1] hold the
+// code (q + 1) of K = 16p + 4s + i. So (vector >> 2s) & 3 gives, per row lane, the codes of 4
+// consecutive K, ready for a u8 x s8 dot product against a broadcast of 4 activation bytes.
+struct block_i2_g128x8 {
+    uint16_t d[8];
+    uint8_t  qs[8 * QK_I2_G128 / 4];
+};
+static_assert(sizeof(block_i2_g128x8) == 8 * sizeof(block_i2_g128), "wrong block_i2_g128x8 size");
+
+static int repack_i2_g128_to_i2_g128_8(struct ggml_tensor * t, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_I2_G128);
+    const int64_t nrow    = ggml_nrows(t);
+    const int64_t nblocks = t->ne[0] / QK_I2_G128;
+    GGML_ASSERT(data_size == (size_t) (nrow * nblocks) * sizeof(block_i2_g128));
+    if (t->ne[1] % 8 != 0 || t->ne[0] % QK_I2_G128 != 0) {
+        return -1;
+    }
+
+    block_i2_g128x8 *     dst = (block_i2_g128x8 *) t->data;
+    const block_i2_g128 * src = (const block_i2_g128 *) data;
+    for (int64_t r0 = 0; r0 < nrow; r0 += 8) {
+        for (int64_t kb = 0; kb < nblocks; kb++, dst++) {
+            memset(dst->qs, 0, sizeof(dst->qs));
+            for (int r = 0; r < 8; r++) {
+                const block_i2_g128 & x = src[(r0 + r) * nblocks + kb];
+                dst->d[r] = x.d;
+                for (int e = 0; e < QK_I2_G128; e++) {
+                    const uint8_t code = (x.qs[e % 32] >> (2 * (e / 32))) & 3;
+                    const int p = e / 16, s = (e % 16) / 4, i = e % 4;
+                    dst->qs[p * 32 + r * 4 + i] |= (uint8_t) (code << (2 * s));
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+// max K supported by the per-call activation tables (K / 32 entries per activation row)
+static constexpr int I2_G128_MAX_K = 16384;
+
+// out[a][0 .. 8*ng) = W[8*ng rows] . y[a], a < na <= 4; w holds ng row groups of n / 128 blocks
+static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w, int ng,
+                                  const block_q8_0 * const * y, int na, float * const * out) {
+    GGML_ASSERT(n % QK_I2_G128 == 0 && n <= I2_G128_MAX_K && na >= 1 && na <= 4);
+    const int nbk = n / QK_I2_G128;
+    const int nb8 = n / QK8_0;
+
+    // per activation block scale and sum, shared by all row groups
+    float   dy[4][I2_G128_MAX_K / QK8_0];
+    int32_t sy[4][I2_G128_MAX_K / QK8_0];
+    for (int a = 0; a < na; a++) {
+        for (int b = 0; b < nb8; b++) {
+            dy[a][b] = GGML_CPU_FP16_TO_FP32(y[a][b].d);
+            int32_t s = 0;
+            for (int j = 0; j < QK8_0; j++) {
+                s += y[a][b].qs[j];
+            }
+            sy[a][b] = s;
+        }
+    }
+
+#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    const __m512i m3z = _mm512_set1_epi8(3);
+    // permute y so that low lanes see int32 s and high lanes see int32 4 + s
+    const __m512i idxz[4] = {
+        _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 4, 4, 4, 4, 4, 4, 4, 4),
+        _mm512_setr_epi32(1, 1, 1, 1, 1, 1, 1, 1, 5, 5, 5, 5, 5, 5, 5, 5),
+        _mm512_setr_epi32(2, 2, 2, 2, 2, 2, 2, 2, 6, 6, 6, 6, 6, 6, 6, 6),
+        _mm512_setr_epi32(3, 3, 3, 3, 3, 3, 3, 3, 7, 7, 7, 7, 7, 7, 7, 7),
+    };
+#else
+    const __m256i m3 = _mm256_set1_epi8(3);
+#endif
+#if !(defined(__AVX512VNNI__) && defined(__AVX512VL__)) && !defined(__AVXVNNI__)
+    const __m256i ones16 = _mm256_set1_epi16(1);
+#endif
+    for (int g = 0; g < ng; g++) {
+        const block_i2_g128x8 * wg = w + (int64_t) g * nbk;
+        __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+        for (int kb = 0; kb < nbk; kb++) {
+            const block_i2_g128x8 & x = wg[kb];
+            // bf16 -> f32 is a 16-bit left shift
+            const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) x.d)), 16));
+            for (int b = 0; b < 4; b++) {
+                const int bi = kb * 4 + b;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+                // low 256 bits hold K chunks 0..3 of this 32-K step, high 256 bits chunks 4..7
+                const __m512i pz = _mm512_loadu_si512((const void *) (x.qs + 64 * b));
+                const __m512i Wz[4] = {
+                    _mm512_and_si512(pz, m3z), _mm512_and_si512(_mm512_srli_epi16(pz, 2), m3z),
+                    _mm512_and_si512(_mm512_srli_epi16(pz, 4), m3z), _mm512_and_si512(_mm512_srli_epi16(pz, 6), m3z),
+                };
+                for (int a = 0; a < na; a++) {
+                    const __m512i yz = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) y[a][bi].qs));
+                    __m512i iz = _mm512_setzero_si512();
+                    for (int s = 0; s < 4; s++) {
+                        iz = _mm512_dpbusd_epi32(iz, Wz[s], _mm512_permutexvar_epi32(idxz[s], yz));
+                    }
+                    __m256i isum = _mm256_add_epi32(_mm512_castsi512_si256(iz), _mm512_extracti64x4_epi64(iz, 1));
+                    isum = _mm256_sub_epi32(isum, _mm256_set1_epi32(sy[a][bi]));
+                    const __m256 d = _mm256_mul_ps(dw, _mm256_set1_ps(dy[a][bi]));
+                    acc[a] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(isum), acc[a]);
+                }
+#else
+                const __m256i p0 = _mm256_loadu_si256((const __m256i *) (x.qs + 64 * b));
+                const __m256i p1 = _mm256_loadu_si256((const __m256i *) (x.qs + 64 * b + 32));
+                // W[j] holds the codes of K = 32b + 4j .. 32b + 4j + 3 for all 8 rows
+                const __m256i W[8] = {
+                    _mm256_and_si256(p0, m3), _mm256_and_si256(_mm256_srli_epi16(p0, 2), m3),
+                    _mm256_and_si256(_mm256_srli_epi16(p0, 4), m3), _mm256_and_si256(_mm256_srli_epi16(p0, 6), m3),
+                    _mm256_and_si256(p1, m3), _mm256_and_si256(_mm256_srli_epi16(p1, 2), m3),
+                    _mm256_and_si256(_mm256_srli_epi16(p1, 4), m3), _mm256_and_si256(_mm256_srli_epi16(p1, 6), m3),
+                };
+                for (int a = 0; a < na; a++) {
+                    const int8_t * yq = y[a][bi].qs;
+                    __m256i isum = _mm256_setzero_si256();
+                    for (int j = 0; j < 8; j++) {
+                        int32_t y4;
+                        memcpy(&y4, yq + 4 * j, sizeof(y4));
+                        const __m256i yb = _mm256_set1_epi32(y4);
+#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+                        isum = _mm256_dpbusd_epi32(isum, W[j], yb);
+#elif defined(__AVXVNNI__)
+                        isum = _mm256_dpbusd_avx_epi32(isum, W[j], yb);
+#else
+                        isum = _mm256_add_epi32(isum, _mm256_madd_epi16(_mm256_maddubs_epi16(W[j], yb), ones16));
+#endif
+                    }
+                    // codes are q + 1, so subtract the activation sum once
+                    isum = _mm256_sub_epi32(isum, _mm256_set1_epi32(sy[a][bi]));
+                    const __m256 d = _mm256_mul_ps(dw, _mm256_set1_ps(dy[a][bi]));
+                    acc[a] = _mm256_fmadd_ps(d, _mm256_cvtepi32_ps(isum), acc[a]);
+                }
+#endif
+            }
+        }
+        for (int a = 0; a < na; a++) {
+            _mm256_storeu_ps(out[a] + 8 * g, acc[a]);
+        }
+    }
+#else
+    for (int g = 0; g < ng; g++) {
+        const block_i2_g128x8 * wg = w + (int64_t) g * nbk;
+        float acc[4][8] = {};
+        for (int kb = 0; kb < nbk; kb++) {
+            const block_i2_g128x8 & x = wg[kb];
+            for (int b = 0; b < 4; b++) {
+                const int bi = kb * 4 + b;
+                for (int a = 0; a < na; a++) {
+                    for (int r = 0; r < 8; r++) {
+                        int32_t isum = 0;
+                        for (int k = 0; k < QK8_0; k++) {
+                            const int e = 32 * b + k;
+                            const int p = e / 16, s = (e % 16) / 4, i = e % 4;
+                            isum += ((x.qs[p * 32 + r * 4 + i] >> (2 * s)) & 3) * y[a][bi].qs[k];
+                        }
+                        acc[a][r] += GGML_BF16_TO_FP32(ggml_bf16_t{ x.d[r] }) * dy[a][bi] * (float) (isum - sy[a][bi]);
+                    }
+                }
+            }
+        }
+        for (int a = 0; a < na; a++) {
+            memcpy(out[a] + 8 * g, acc[a], sizeof(acc[a]));
+        }
+    }
+#endif
+}
+
+class tensor_traits_i2_g128 : public tensor_traits_base {
+    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        const size_t q8_size = ggml_row_size(GGML_TYPE_Q8_0, ggml_nelements(op->src[1]));
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:
+                size = q8_size;
+                return true;
+            case GGML_OP_MUL_MAT_ID:
+                // + per expert row counts and (slot, token) mapping
+                size = GGML_PAD(q8_size, sizeof(int64_t)) + sizeof(int64_t) * op->src[0]->ne[2] * (op->src[1]->ne[2] + 1);
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        switch (op->op) {
+            case GGML_OP_MUL_MAT:    forward_mul_mat(params, op);    return true;
+            case GGML_OP_MUL_MAT_ID: forward_mul_mat_id(params, op); return true;
+            default:                 return false;
+        }
+    }
+
+    // src1 rows (f32) -> Q8_0 rows in wdata, all planes
+    static void quantize_src1(const ggml_compute_params * params, const ggml_tensor * src1, char * wdata) {
+        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+        const size_t  nbw1  = ggml_row_size(GGML_TYPE_Q8_0, src1->ne[0]);
+        const int64_t nrows = src1->ne[1] * src1->ne[2];
+        for (int64_t r = params->ith; r < nrows; r += params->nth) {
+            const int64_t i11 = r % src1->ne[1];
+            const int64_t i12 = r / src1->ne[1];
+            from_float((const float *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]), wdata + r * nbw1, src1->ne[0]);
+        }
+    }
+
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && nb0 == sizeof(float));
+        GGML_ASSERT(ne02 == 1 && ne03 == 1 && ne13 == 1);
+
+        char * wdata = (char *) params->wdata;
+        quantize_src1(params, src1, wdata);
+        ggml_barrier(params->threadpool);
+
+        // split row groups across threads, each thread runs all activation rows
+        const size_t  nbw1 = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+        const int64_t ng   = ne01 / 8;
+        const int64_t g0   = params->ith * ng / params->nth;
+        const int64_t g1   = (params->ith + 1) * ng / params->nth;
+        if (g0 >= g1) {
+            return;
+        }
+        const block_i2_g128x8 * w = (const block_i2_g128x8 *) src0->data + g0 * (ne00 / QK_I2_G128);
+        const int64_t nr1 = ne11 * ne12;
+        for (int64_t r = 0; r < nr1; r += 4) {
+            const int na = (int) MIN(4, nr1 - r);
+            const block_q8_0 * y[4];
+            float *            out[4];
+            for (int a = 0; a < na; a++) {
+                const int64_t i11 = (r + a) % ne11;
+                const int64_t i12 = (r + a) / ne11;
+                y[a]   = (const block_q8_0 *) (wdata + (r + a) * nbw1);
+                out[a] = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2) + g0 * 8;
+            }
+            ggml_gemm_i2_g128_8x4((int) ne00, w, (int) (g1 - g0), y, na, out);
+        }
+    }
+
+    void forward_mul_mat_id(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        const ggml_tensor * ids  = op->src[2];
+        ggml_tensor *       dst  = op;
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && nb0 == sizeof(float));
+        GGML_ASSERT(ne03 == 1 && ne13 == 1);
+
+        const int n_ids = ids->ne[0];
+        const int n_as  = ne02;
+
+        struct mmid_row_mapping {
+            int32_t i1;
+            int32_t i2;
+        };
+
+        char * wdata = (char *) params->wdata;
+        const size_t nbw1 = ggml_row_size(GGML_TYPE_Q8_0, ne10);
+        int64_t * matrix_row_counts = (int64_t *) (wdata + GGML_PAD(nbw1 * ne11 * ne12, sizeof(int64_t))); // [n_as]
+        mmid_row_mapping * matrix_rows = (mmid_row_mapping *) (matrix_row_counts + n_as);               // [n_as][ne12]
+
+        quantize_src1(params, src1, wdata);
+
+        if (params->ith == 0) {
+            memset(matrix_row_counts, 0, n_as * sizeof(int64_t));
+            for (int32_t iid1 = 0; iid1 < ids->ne[1]; ++iid1) {
+                for (int32_t id = 0; id < n_ids; ++id) {
+                    const int32_t i02 = *(const int32_t *) ((const char *) ids->data + iid1 * ids->nb[1] + id * ids->nb[0]);
+                    GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                    if (i02 == -1) {
+                        memset((char *) dst->data + id * nb1 + iid1 * nb2, 0, ne0 * sizeof(float));
+                        continue;
+                    }
+                    matrix_rows[i02 * ne12 + matrix_row_counts[i02]] = { id, iid1 };
+                    matrix_row_counts[i02] += 1;
+                }
+            }
+        }
+        ggml_barrier(params->threadpool);
+
+        const int64_t ng  = ne01 / 8;
+        const int64_t g0  = params->ith * ng / params->nth;
+        const int64_t g1  = (params->ith + 1) * ng / params->nth;
+        if (g0 >= g1) {
+            return;
+        }
+        const int64_t nbk = ne00 / QK_I2_G128;
+        for (int cur_a = 0; cur_a < n_as; ++cur_a) {
+            const int64_t cne1 = matrix_row_counts[cur_a];
+            const block_i2_g128x8 * w = (const block_i2_g128x8 *) ((const char *) src0->data + cur_a * nb02) + g0 * nbk;
+            for (int64_t r = 0; r < cne1; r += 4) {
+                const int na = (int) MIN(4, cne1 - r);
+                const block_q8_0 * y[4];
+                float *            out[4];
+                for (int a = 0; a < na; a++) {
+                    const mmid_row_mapping m = matrix_rows[cur_a * ne12 + r + a];
+                    y[a]   = (const block_q8_0 *) (wdata + ((m.i1 % ne11) + m.i2 * ne11) * nbw1);
+                    out[a] = (float *) ((char *) dst->data + m.i1 * nb1 + m.i2 * nb2) + g0 * 8;
+                }
+                ggml_gemm_i2_g128_8x4((int) ne00, w, (int) (g1 - g0), y, na, out);
+            }
+        }
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_LOG_DEBUG("%s: repack tensor %s with i2_g128_8\n", __func__, t->name);
+        return repack_i2_g128_to_i2_g128_8(t, data, data_size);
+    }
+};
+
 }  // namespace ggml::cpu::repack
 
 static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(const struct ggml_tensor * cur) {
@@ -5157,6 +5473,11 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             if (cur->ne[1] % 4 == 0) {
                 return &q1_0_4x4_q8_0;
             }
+        }
+    } else if (cur->type == GGML_TYPE_I2_G128) {
+        static const ggml::cpu::repack::tensor_traits_i2_g128 i2_g128_8;
+        if (cur->ne[1] % 8 == 0 && cur->ne[0] % QK_I2_G128 == 0 && cur->ne[0] <= ggml::cpu::repack::I2_G128_MAX_K) {
+            return &i2_g128_8;
         }
     }
 

@@ -262,7 +262,8 @@ extern "C" {
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_TL2     = 44,
-        GGML_TYPE_COUNT   = 45,
+        GGML_TYPE_I2_G128 = 45, // ternary, group 128, bf16 scale
+        GGML_TYPE_COUNT   = 46,
     };
 
     // [TAG_GGML_PREC]
@@ -319,6 +320,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        GGML_FTYPE_MOSTLY_I2_G128 = 30, // except 1d tensors
     };
 
     // available tensor operations:

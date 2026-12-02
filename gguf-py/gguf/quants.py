@@ -708,6 +708,45 @@ class Q2_0(__Quant, qtype=GGMLQuantizationType.Q2_0):
         return (d * qs.astype(np.float32))
 
 
+class I2_G128(__Quant, qtype=GGMLQuantizationType.I2_G128):
+    # same as quantize_row_i2_g128_ref in ggml-quants.c
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        a = np.abs(blocks)
+        amean = a.mean(axis=-1, keepdims=True, dtype=np.float32)
+        with np.errstate(divide="ignore"):
+            id = np.where(amean == 0, 0, 1 / amean)
+        q = np_roundf(blocks * id).clip(-1, 1)
+
+        # least-squares scale over nonzero q
+        nz = q != 0
+        n_nz = nz.sum(axis=-1, keepdims=True)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            d = np.where(n_nz == 0, 0, (a * nz).sum(axis=-1, keepdims=True, dtype=np.float32) / n_nz).astype(np.float32)
+        d = BF16.quantize_blocks(d)
+
+        # element 32*g + j goes to qs[j], bits [2g, 2g+1]
+        qs = (q + 1).astype(np.uint8).reshape((n_blocks, 4, 32)) << np.array([0, 2, 4, 6], dtype=np.uint8).reshape((1, 4, 1))
+        qs = qs[:, 0] | qs[:, 1] | qs[:, 2] | qs[:, 3]
+
+        return np.concatenate([d, qs], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        n_blocks = blocks.shape[0]
+
+        d, qs = np.hsplit(blocks, [2])
+
+        d = BF16.dequantize_blocks(d)
+
+        qs = qs.reshape((n_blocks, 1, 32)) >> np.array([0, 2, 4, 6], dtype=np.uint8).reshape((1, 4, 1))
+        qs = (qs & 0x03).reshape((n_blocks, -1)).astype(np.int8) - np.int8(1)
+
+        return (d * qs.astype(np.float32))
+
+
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
     # e2m1 values (doubled)
     # ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf

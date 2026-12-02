@@ -191,6 +191,15 @@ typedef struct {
 } block_q2_0;
 static_assert(sizeof(block_q2_0) == sizeof(ggml_half) + QK2_0 / 4, "wrong q2_0 block size/padding");
 
+// ternary {-1, 0, +1}, group 128, bf16 scale (2.125 bpw)
+// qs[j] bits [2g, 2g+1] hold code (q + 1) of element 32*g + j, g = 0..3
+#define QK_I2_G128 128
+typedef struct {
+    uint16_t d;                  // bf16 scale
+    uint8_t  qs[QK_I2_G128 / 4];
+} block_i2_g128;
+static_assert(sizeof(block_i2_g128) == sizeof(uint16_t) + QK_I2_G128 / 4, "wrong i2_g128 block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta

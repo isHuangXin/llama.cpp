@@ -106,6 +106,45 @@ void quantize_row_q2_0_ref(const float * GGML_RESTRICT x, block_q2_0 * GGML_REST
     }
 }
 
+// ternary absmean: q = clamp(round(w / mean|w|), -1, 1), then least-squares scale over nonzero q
+void quantize_row_i2_g128_ref(const float * GGML_RESTRICT x, block_i2_g128 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_I2_G128;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*qk;
+
+        float amean = 0.0f;
+        for (int j = 0; j < qk; j++) {
+            amean += fabsf(xb[j]);
+        }
+        amean /= qk;
+        const float id = amean > 0.0f ? 1.0f / amean : 0.0f;
+
+        int8_t q[QK_I2_G128];
+        float  sum_nz = 0.0f;
+        int    n_nz   = 0;
+        for (int j = 0; j < qk; j++) {
+            int v = (int) roundf(xb[j] * id);
+            v = v < -1 ? -1 : (v > 1 ? 1 : v);
+            q[j] = (int8_t) v;
+            if (v != 0) {
+                sum_nz += fabsf(xb[j]);
+                n_nz++;
+            }
+        }
+
+        y[i].d = GGML_FP32_TO_BF16(n_nz > 0 ? sum_nz / n_nz : 0.0f).bits;
+
+        for (int j = 0; j < qk / 4; j++) {
+            y[i].qs[j] = (uint8_t) ((q[j] + 1) | ((q[j + 32] + 1) << 2) | ((q[j + 64] + 1) << 4) | ((q[j + 96] + 1) << 6));
+        }
+    }
+}
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
@@ -455,6 +494,23 @@ void dequantize_row_q2_0(const block_q2_0 * GGML_RESTRICT x, float * GGML_RESTRI
             const uint8_t q = (x[i].qs[byte_index] >> bit_offset) & 0x03;
             // 00=-1, 01=0, 10=+1, 11=+2
             y[i*qk + j] = ((int)q - 1) * d;
+        }
+    }
+}
+
+void dequantize_row_i2_g128(const block_i2_g128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_I2_G128;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_BF16_TO_FP32((ggml_bf16_t){ x[i].d });
+
+        for (int j = 0; j < qk; ++j) {
+            const int q = (x[i].qs[j % 32] >> (2 * (j / 32))) & 3;
+            y[i*qk + j] = (q - 1) * d;
         }
     }
 }
@@ -2133,6 +2189,12 @@ size_t quantize_q2_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
         qrow += row_size;
     }
     return nrow * row_size;
+}
+
+size_t quantize_i2_g128(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_i2_g128_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_I2_G128, n_per_row);
 }
 
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5631,6 +5693,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_Q2_0:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_q2_0, data, nb);
+            } break;
+        case GGML_TYPE_I2_G128:
+            {
+                const block_i2_g128 * q = (const block_i2_g128 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_float(GGML_BF16_TO_FP32((ggml_bf16_t){ q[i].d }), i)) {
+                        return false;
+                    }
+                }
             } break;
         case GGML_TYPE_Q4_0:
             {
