@@ -497,6 +497,65 @@ void ggml_vec_silu_f32(const int n, float * y, const float * x) {
     }
 }
 
+// tanh(x) = sign(x) * (1 - 2 / (exp(2|x|) + 1)); |x| is clamped to 9, where tanh is 1 in f32
+void ggml_vec_tanh_f32_simd(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 one = _mm512_set1_ps(1.0f), two = _mm512_set1_ps(2.0f), lim = _mm512_set1_ps(9.0f);
+    for (; i + 15 < n; i += 16) {
+        const __m512 v = _mm512_loadu_ps(x + i);
+        const __m512 a = _mm512_min_ps(_mm512_abs_ps(v), lim);
+        const __m512 t = _mm512_sub_ps(one, _mm512_div_ps(two, _mm512_add_ps(ggml_v_expf(_mm512_add_ps(a, a)), one)));
+        // copy the sign of v
+        _mm512_storeu_ps(y + i, _mm512_or_ps(t, _mm512_and_ps(v, _mm512_set1_ps(-0.0f))));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    const __m256 one = _mm256_set1_ps(1.0f), two = _mm256_set1_ps(2.0f), lim = _mm256_set1_ps(9.0f), sgn = _mm256_set1_ps(-0.0f);
+    for (; i + 7 < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        const __m256 a = _mm256_min_ps(_mm256_andnot_ps(sgn, v), lim);
+        const __m256 t = _mm256_sub_ps(one, _mm256_div_ps(two, _mm256_add_ps(ggml_v_expf(_mm256_add_ps(a, a)), one)));
+        _mm256_storeu_ps(y + i, _mm256_or_ps(t, _mm256_and_ps(v, sgn)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const float32x4_t one = vdupq_n_f32(1.0f), two = vdupq_n_f32(2.0f), lim = vdupq_n_f32(9.0f);
+    for (; i + 3 < n; i += 4) {
+        const float32x4_t v = vld1q_f32(x + i);
+        const float32x4_t a = vminq_f32(vabsq_f32(v), lim);
+        const float32x4_t t = vsubq_f32(one, vdivq_f32(two, vaddq_f32(ggml_v_expf(vaddq_f32(a, a)), one)));
+        vst1q_f32(y + i, vbslq_f32(vdupq_n_u32(0x80000000), v, t));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = tanhf(x[i]);
+    }
+}
+
+void ggml_vec_sigmoid_f32_simd(const int n, float * y, const float * x) {
+    int i = 0;
+#if defined(__AVX512F__) && defined(__AVX512DQ__)
+    const __m512 one = _mm512_set1_ps(1.0f);
+    for (; i + 15 < n; i += 16) {
+        const __m512 v = _mm512_loadu_ps(x + i);
+        _mm512_storeu_ps(y + i, _mm512_div_ps(one, _mm512_add_ps(one, ggml_v_expf(_mm512_sub_ps(_mm512_setzero_ps(), v)))));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    const __m256 one = _mm256_set1_ps(1.0f);
+    for (; i + 7 < n; i += 8) {
+        const __m256 v = _mm256_loadu_ps(x + i);
+        _mm256_storeu_ps(y + i, _mm256_div_ps(one, _mm256_add_ps(one, ggml_v_expf(_mm256_sub_ps(_mm256_setzero_ps(), v)))));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    for (; i + 3 < n; i += 4) {
+        vst1q_f32(y + i, vdivq_f32(one, vaddq_f32(one, ggml_v_expf(vnegq_f32(vld1q_f32(x + i))))));
+    }
+#endif
+    for (; i < n; ++i) {
+        y[i] = 1.f / (1.f + expf(-x[i]));
+    }
+}
+
 void ggml_vec_swiglu_f32(const int n, float * y, const float * x, const float * g) {
     int i = 0;
 #if defined(__AVX512F__) && defined(__AVX512DQ__)
