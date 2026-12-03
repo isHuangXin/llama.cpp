@@ -1457,6 +1457,8 @@ void ggml_vec_dot_q8_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const voi
 
     // Main loop
     for (; ib < nb; ++ib) {
+        // weight rows are streamed (e.g. a large LM head): prefetch ~2 KB ahead, past the row end too
+        _mm_prefetch((const char *) (x + ib) + 2048, _MM_HINT_T0);
         // Compute combined scale for the block
         const __m256 d = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(x[ib].d) * GGML_CPU_FP16_TO_FP32(y[ib].d));
         __m256i qx = _mm256_loadu_si256((const __m256i *)x[ib].qs);

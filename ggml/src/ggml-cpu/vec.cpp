@@ -149,6 +149,9 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     __m512 c1 = _mm512_setzero_ps();
     __m512 c2 = _mm512_setzero_ps();
     for (; i + 64 <= n; i += 64) {
+        // weight rows are streamed: prefetch ~2 KB ahead, past the row end too
+        _mm_prefetch((const char *) (x + i) + 2048, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i) + 2048 + 64, _MM_HINT_T0);
         c1 = _mm512_dpbf16_ps(c1, m512bh(_mm512_loadu_si512((x + i))),
                              m512bh(_mm512_loadu_si512((y + i))));
         c2 = _mm512_dpbf16_ps(c2, m512bh(_mm512_loadu_si512((x + i + 32))),
