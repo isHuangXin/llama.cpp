@@ -1,4 +1,5 @@
 #include "unary-ops.h"
+#include "vec.h"
 
 static inline float op_abs(float x) {
     return fabsf(x);
@@ -105,6 +106,17 @@ static inline void vec_unary_op(int64_t n, dst_t * y, const src0_t * x) {
     for (int i = 0; i < n; i++) {
         y[i] = f32_to_dst(op(src0_to_f32(x[i])));
     }
+}
+
+// f32 tanh / sigmoid use the SIMD kernels
+template <>
+inline void vec_unary_op<op_tanh, float, float>(int64_t n, float * y, const float * x) {
+    ggml_vec_tanh_f32_simd((int) n, y, x);
+}
+
+template <>
+inline void vec_unary_op<op_sigmoid, float, float>(int64_t n, float * y, const float * x) {
+    ggml_vec_sigmoid_f32_simd((int) n, y, x);
 }
 
 template <float (*op)(float), typename src0_t, typename dst_t>
