@@ -18,6 +18,10 @@
 #include <vector>
 #include <algorithm>
 #include <cstdio>  // for GGML_ASSERT
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "repack.h"
 
@@ -4991,6 +4995,9 @@ static int repack_i2_g128_to_i2_g128_8(struct ggml_tensor * t, const void * GGML
 
 // Activations for the I2_G128 kernels: int8 with one scale per 128 values (same group as the
 // weights), plus the int sum of the group so the +1 code offset is removed once per group.
+#ifndef I2_G128_PF_DIST
+#define I2_G128_PF_DIST 2048
+#endif
 struct block_q8_g128 {
     float   d;
     int32_t s;
@@ -5018,10 +5025,12 @@ static void quantize_row_q8_g128(const float * GGML_RESTRICT x, block_q8_g128 * 
     }
 }
 
-// out[a][0 .. 8*ng) = W[8*ng rows] . y[a], a < na <= 4; w holds ng row groups of n / 128 blocks
-static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w, int ng,
-                                  const block_q8_g128 * const * y, int na, float * const * out) {
-    GGML_ASSERT(n % QK_I2_G128 == 0 && na >= 1 && na <= 4);
+// out[a][0 .. 8*ng) = W[8*ng rows] . y[a], a < NA <= 4; w holds ng row groups of n / 128 blocks
+// NA is a template parameter so the per-row accumulators stay in registers
+template <int NA>
+static void ggml_gemm_i2_g128_8xN(int n, const block_i2_g128x8 * GGML_RESTRICT w, int ng,
+                                  const block_q8_g128 * const * y, float * const * out) {
+    constexpr int na = NA;
     const int nbk = n / QK_I2_G128;
 
 #if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
@@ -5035,10 +5044,24 @@ static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w
     };
     for (int g = 0; g < ng; g++) {
         const block_i2_g128x8 * wg = w + (int64_t) g * nbk;
-        __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+        __m256 acc[NA];
+        for (int a = 0; a < na; a++) {
+            acc[a] = _mm256_setzero_ps();
+        }
         for (int kb = 0; kb < nbk; kb++) {
             const block_i2_g128x8 & x = wg[kb];
-            __m512i iz[4] = { _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512(), _mm512_setzero_si512() };
+            // weights stream from memory once: prefetch ahead (row groups are contiguous)
+            for (int l = 0; l < (int) sizeof(block_i2_g128x8); l += 64) {
+                _mm_prefetch((const char *) &x + I2_G128_PF_DIST + l, _MM_HINT_T0);
+            }
+            // NC independent accumulators per activation row hide the dpbusd latency
+            constexpr int NC = 4 / NA;
+            __m512i izc[NA][NC];
+            for (int a = 0; a < na; a++) {
+                for (int c = 0; c < NC; c++) {
+                    izc[a][c] = _mm512_setzero_si512();
+                }
+            }
             for (int b = 0; b < 4; b++) {
                 const __m512i pz = _mm512_loadu_si512((const void *) (x.qs + 64 * b));
                 const __m512i W[4] = {
@@ -5047,10 +5070,16 @@ static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w
                 };
                 for (int a = 0; a < na; a++) {
                     const __m512i yz = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (y[a][kb].qs + 32 * b)));
-                    iz[a] = _mm512_dpbusd_epi32(iz[a], W[0], _mm512_permutexvar_epi32(idx[0], yz));
-                    iz[a] = _mm512_dpbusd_epi32(iz[a], W[1], _mm512_permutexvar_epi32(idx[1], yz));
-                    iz[a] = _mm512_dpbusd_epi32(iz[a], W[2], _mm512_permutexvar_epi32(idx[2], yz));
-                    iz[a] = _mm512_dpbusd_epi32(iz[a], W[3], _mm512_permutexvar_epi32(idx[3], yz));
+                    for (int s = 0; s < 4; s++) {
+                        izc[a][s % NC] = _mm512_dpbusd_epi32(izc[a][s % NC], W[s], _mm512_permutexvar_epi32(idx[s], yz));
+                    }
+                }
+            }
+            __m512i iz[NA];
+            for (int a = 0; a < na; a++) {
+                iz[a] = izc[a][0];
+                for (int c = 1; c < NC; c++) {
+                    iz[a] = _mm512_add_epi32(iz[a], izc[a][c]);
                 }
             }
             // bf16 -> f32 is a 16-bit left shift
@@ -5076,6 +5105,9 @@ static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w
         __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
         for (int kb = 0; kb < nbk; kb++) {
             const block_i2_g128x8 & x = wg[kb];
+            for (int l = 0; l < (int) sizeof(block_i2_g128x8); l += 64) {
+                _mm_prefetch((const char *) &x + I2_G128_PF_DIST + l, _MM_HINT_T0);
+            }
             __m256i isum[4] = { _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256() };
             for (int h = 0; h < 8; h++) {
                 // vector h covers K = 16h .. 16h + 15; shift s gives K = 16h + 4s .. 16h + 4s + 3
@@ -5127,12 +5159,185 @@ static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w
 #endif
 }
 
+static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w, int ng,
+                                  const block_q8_g128 * const * y, int na, float * const * out) {
+    GGML_ASSERT(n % QK_I2_G128 == 0 && na >= 1 && na <= 4);
+    switch (na) {
+        case 1:  ggml_gemm_i2_g128_8xN<1>(n, w, ng, y, out); break;
+        case 2:  ggml_gemm_i2_g128_8xN<2>(n, w, ng, y, out); break;
+        case 3:  ggml_gemm_i2_g128_8xN<3>(n, w, ng, y, out); break;
+        default: ggml_gemm_i2_g128_8xN<4>(n, w, ng, y, out); break;
+    }
+}
+
+// ---- AMX-INT8 path for I2_G128 with many activation rows (prefill) ----
+// TDPBUSD multiplies u8 A by s8 B: A = activations + 128 (16 rows x 64 K), B = ternary weights q in
+// {-1, 0, 1} in VNNI layout (16 K-quads x 16 rows x 4). The repacked layout already holds, for a
+// shift s of vector p, the K-quad 4p + s of 8 rows, so two block_i2_g128x8 give a 16-row B tile
+// row directly. The +128 offset is removed with 128 * sum(q) per row and group.
+// clang names the AMX macros __AMXINT8__ / __AMXTILE__, gcc __AMX_INT8__ / __AMX_TILE__.
+#if (defined(__AMX_INT8__) || defined(__AMXINT8__)) && (defined(__AMX_TILE__) || defined(__AMXTILE__)) && \
+    defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__) && defined(__linux__)
+#define GGML_I2_G128_AMX 1
+
+struct i2_g128_amx_cfg {
+    uint8_t  palette_id;
+    uint8_t  start_row;
+    uint8_t  reserved[14];
+    uint16_t colsb[16];
+    uint8_t  rows[16];
+};
+
+// min activation rows for the AMX path (GGML_I2_G128_AMX_MIN), 0 disables it (GGML_I2_G128_AMX=0)
+static int i2_g128_amx_min_rows() {
+    static const int min_rows = [] {
+        const char * en = getenv("GGML_I2_G128_AMX");
+        if (en && atoi(en) == 0) {
+            return 0;
+        }
+        // AMX tile data needs a per-process permission (ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)
+        if (syscall(SYS_arch_prctl, 0x1023, 18) != 0) {
+            return 0;
+        }
+        const char * mn = getenv("GGML_I2_G128_AMX_MIN");
+        return mn ? std::max(1, atoi(mn)) : 16;
+    }();
+    return min_rows;
+}
+
+// per-thread tile config, identical to the one of amx/mmq.cpp so both kernels can share a thread;
+// tiles 4 (A), 5 (B) and 6 (C) are used, all 16 rows x 64 bytes
+static void i2_g128_amx_config() {
+    static thread_local bool done = false;
+    if (done) {
+        return;
+    }
+    alignas(64) i2_g128_amx_cfg tc = {};
+    tc.palette_id = 1;
+    tc.rows[0] = 8;  tc.colsb[0] = 64;
+    tc.rows[1] = 8;  tc.colsb[1] = 64;
+    tc.rows[2] = 16; tc.colsb[2] = 32;
+    tc.rows[3] = 16; tc.colsb[3] = 32;
+    for (int i = 4; i < 8; i++) {
+        tc.rows[i] = 16; tc.colsb[i] = 64;
+    }
+    _tile_loadconfig(&tc);
+    done = true;
+}
+
+// activation rows -> A: u8 (q + 128), row stride n, padded with zero activations to a multiple of 16 rows;
+// scales per 16-row tile and group: da[(tile * nbk + g) * 16 + row in tile]
+static void i2_g128_amx_gather(const block_q8_g128 * const * y, int ntok, int n, uint8_t * A, float * da) {
+    const int     nbk = n / QK_I2_G128;
+    const int     ntp = GGML_PAD(ntok, 16);
+    const __m512i off = _mm512_set1_epi8((char) 0x80);
+    for (int t = 0; t < ntp; t++) {
+        uint8_t * a  = A + (size_t) t * n;
+        float *   dt = da + (size_t) (t / 16) * nbk * 16 + t % 16;
+        if (t >= ntok) {
+            memset(a, 0x80, n);
+            for (int g = 0; g < nbk; g++) {
+                dt[g * 16] = 0.0f;
+            }
+            continue;
+        }
+        for (int g = 0; g < nbk; g++) {
+            const block_q8_g128 & b = y[t][g];
+            _mm512_storeu_si512(a + g * QK_I2_G128,      _mm512_xor_si512(_mm512_loadu_si512(b.qs),      off));
+            _mm512_storeu_si512(a + g * QK_I2_G128 + 64, _mm512_xor_si512(_mm512_loadu_si512(b.qs + 64), off));
+            dt[g * 16] = b.d;
+        }
+    }
+}
+
+// out[t][0 .. 16) = W[16 rows of x8 blocks w0, w1] . y[t] for the ntok gathered rows of A
+static void i2_g128_amx_rows16(int n, const block_i2_g128x8 * GGML_RESTRICT w0, const block_i2_g128x8 * GGML_RESTRICT w1,
+                               const uint8_t * A, const float * da, int ntok, float * const * out) {
+    const int nbk = n / QK_I2_G128;
+    const int ntt = (ntok + 15) / 16;
+
+    // B tiles of all groups (2 x 1 KB each), the +128 correction and the weight scales, built once
+    static thread_local std::vector<__m512i> Bv;
+    static thread_local std::vector<__m512i> cd;
+    Bv.resize((size_t) nbk * 32);
+    cd.resize((size_t) nbk * 2);
+    const __m512i m3  = _mm512_set1_epi8(3);
+    const __m512i one = _mm512_set1_epi8(1);
+    for (int g = 0; g < nbk; g++) {
+        const block_i2_g128x8 & x0 = w0[g];
+        const block_i2_g128x8 & x1 = w1[g];
+        // B tile rows: K-quad 4p + s of rows 0-7 (x0) and 8-15 (x1), q = code - 1
+        __m512i * B    = Bv.data() + (size_t) g * 32;
+        __m512i   qsum = _mm512_setzero_si512();
+        for (int p = 0; p < 8; p++) {
+            const __m512i z = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (x0.qs + 32 * p))),
+                                                 _mm256_loadu_si256((const __m256i *) (x1.qs + 32 * p)), 1);
+            for (int s = 0; s < 4; s++) {
+                const __m512i q = _mm512_sub_epi8(_mm512_and_si512(_mm512_srli_epi16(z, 2 * s), m3), one);
+                B[4 * p + s] = q;
+                qsum = _mm512_dpbusd_epi32(qsum, one, q);
+            }
+        }
+        const __m256i d16 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i *) x0.d)),
+                                                    _mm_loadu_si128((const __m128i *) x1.d), 1);
+        cd[2 * g]     = _mm512_slli_epi32(qsum, 7);
+        cd[2 * g + 1] = _mm512_slli_epi32(_mm512_cvtepu16_epi32(d16), 16);  // bf16 -> f32 bits
+    }
+
+    // C of group g goes to buffer g & 1; the AMX work of group g + 1 is issued before the vector
+    // post-processing of group g, which hides the latency of reading the stored tile back
+    alignas(64) int32_t C[2][16][16];
+    for (int tt = 0; tt < ntt; tt++) {
+        // 16 tokens x 16 rows stay in registers over all groups
+        __m512 acc[16];
+        for (int t = 0; t < 16; t++) {
+            acc[t] = _mm512_setzero_ps();
+        }
+        const uint8_t * a  = A + (size_t) tt * 16 * n;
+        const float *   dt = da + (size_t) tt * nbk * 16;
+        auto issue = [&](int g) {
+            _tile_zero(6);
+            _tile_loadd(4, a + g * QK_I2_G128, n);
+            _tile_loadd(5, Bv.data() + (size_t) g * 32, 64);
+            _tile_dpbusd(6, 4, 5);
+            _tile_loadd(4, a + g * QK_I2_G128 + 64, n);
+            _tile_loadd(5, Bv.data() + (size_t) g * 32 + 16, 64);
+            _tile_dpbusd(6, 4, 5);
+            _tile_stored(6, C[g & 1], 64);
+        };
+        issue(0);
+        for (int g = 0; g < nbk; g++) {
+            if (g + 1 < nbk) {
+                issue(g + 1);
+            }
+            const __m512i corr = cd[2 * g];
+            const __m512  dw   = _mm512_castsi512_ps(cd[2 * g + 1]);
+            for (int t = 0; t < 16; t++) {
+                const __m512 f = _mm512_cvtepi32_ps(_mm512_sub_epi32(_mm512_load_si512(C[g & 1][t]), corr));
+                acc[t] = _mm512_fmadd_ps(f, _mm512_mul_ps(dw, _mm512_set1_ps(dt[g * 16 + t])), acc[t]);
+            }
+        }
+        const int nt = std::min(16, ntok - tt * 16);
+        for (int t = 0; t < nt; t++) {
+            _mm512_storeu_ps(out[tt * 16 + t], acc[t]);
+        }
+    }
+}
+#endif // GGML_I2_G128_AMX
+
 class tensor_traits_i2_g128 : public tensor_traits_base {
     bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
         const size_t q8_size = ggml_nelements(op->src[1]) / QK_I2_G128 * sizeof(block_q8_g128);
         switch (op->op) {
             case GGML_OP_MUL_MAT:
                 size = q8_size;
+#if defined(GGML_I2_G128_AMX)
+                {
+                    // + AMX activations (u8, padded to 16 rows) and their scales
+                    const int64_t ntp = GGML_PAD(op->src[1]->ne[1] * op->src[1]->ne[2], 16);
+                    size = GGML_PAD(q8_size, 64) + ntp * op->src[1]->ne[0] + ntp * (op->src[1]->ne[0] / QK_I2_G128) * sizeof(float);
+                }
+#endif
                 return true;
             case GGML_OP_MUL_MAT_ID:
                 // + per expert row counts and (slot, token) mapping
@@ -5179,16 +5384,56 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
         quantize_src1(params, src1, wdata);
         ggml_barrier(params->threadpool);
 
-        // split row groups across threads, each thread runs all activation rows
         const size_t  nbw1 = act_row_size(ne10);
+        const int64_t nr1  = ne11 * ne12;
+        const int64_t nbk  = ne00 / QK_I2_G128;
+
+#if defined(GGML_I2_G128_AMX)
+        const int amx_min = i2_g128_amx_min_rows();
+        if (amx_min > 0 && nr1 >= amx_min && ne01 % 16 == 0) {
+            // activations -> shared AMX layout, gathered by 16-row tiles
+            const int64_t ntp = GGML_PAD(nr1, 16);
+            uint8_t * A  = (uint8_t *) (wdata + GGML_PAD(nbw1 * nr1, 64));
+            float *   da = (float *) (A + ntp * ne00);
+            for (int64_t tt = params->ith; tt < ntp / 16; tt += params->nth) {
+                const block_q8_g128 * y[16];
+                const int nt = (int) MIN(16, nr1 - tt * 16);
+                for (int t = 0; t < nt; t++) {
+                    y[t] = (const block_q8_g128 *) (wdata + (tt * 16 + t) * nbw1);
+                }
+                i2_g128_amx_gather(y, nt, (int) ne00, A + tt * 16 * ne00, da + tt * 16 * nbk);
+            }
+            ggml_barrier(params->threadpool);
+
+            // split 16-row blocks across threads, each thread runs all activation rows
+            const int64_t nrb = ne01 / 16;
+            const int64_t rb0 = params->ith * nrb / params->nth;
+            const int64_t rb1 = (params->ith + 1) * nrb / params->nth;
+            if (rb0 >= rb1) {
+                return;
+            }
+            i2_g128_amx_config();
+            static thread_local std::vector<float *> out;
+            out.resize(nr1);
+            const block_i2_g128x8 * w = (const block_i2_g128x8 *) src0->data;
+            for (int64_t rb = rb0; rb < rb1; rb++) {
+                for (int64_t t = 0; t < nr1; t++) {
+                    out[t] = (float *) ((char *) dst->data + (t % ne11) * nb1 + (t / ne11) * nb2) + rb * 16;
+                }
+                i2_g128_amx_rows16((int) ne00, w + 2 * rb * nbk, w + (2 * rb + 1) * nbk, A, da, (int) nr1, out.data());
+            }
+            return;
+        }
+#endif
+
+        // split row groups across threads, each thread runs all activation rows
         const int64_t ng   = ne01 / 8;
         const int64_t g0   = params->ith * ng / params->nth;
         const int64_t g1   = (params->ith + 1) * ng / params->nth;
         if (g0 >= g1) {
             return;
         }
-        const block_i2_g128x8 * w = (const block_i2_g128x8 *) src0->data + g0 * (ne00 / QK_I2_G128);
-        const int64_t nr1 = ne11 * ne12;
+        const block_i2_g128x8 * w = (const block_i2_g128x8 *) src0->data + g0 * nbk;
         for (int64_t r = 0; r < nr1; r += 4) {
             const int na = (int) MIN(4, nr1 - r);
             const block_q8_g128 * y[4];
@@ -5248,12 +5493,50 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
         const int64_t ng  = ne01 / 8;
         const int64_t g0  = params->ith * ng / params->nth;
         const int64_t g1  = (params->ith + 1) * ng / params->nth;
-        if (g0 >= g1) {
-            return;
-        }
         const int64_t nbk = ne00 / QK_I2_G128;
+#if defined(GGML_I2_G128_AMX)
+        // experts with enough rows use AMX on 16-row blocks, gathering their rows per thread
+        const int     amx_min = ne01 % 16 == 0 ? i2_g128_amx_min_rows() : 0;
+        const int64_t nrb     = ne01 / 16;
+        const int64_t rb0     = params->ith * nrb / params->nth;
+        const int64_t rb1     = (params->ith + 1) * nrb / params->nth;
+#endif
         for (int cur_a = 0; cur_a < n_as; ++cur_a) {
             const int64_t cne1 = matrix_row_counts[cur_a];
+#if defined(GGML_I2_G128_AMX)
+            if (amx_min > 0 && cne1 >= amx_min) {
+                if (rb0 >= rb1) {
+                    continue;
+                }
+                static thread_local std::vector<uint8_t>               A;
+                static thread_local std::vector<float>                 da;
+                static thread_local std::vector<const block_q8_g128 *> y;
+                static thread_local std::vector<float *>               out;
+                const int64_t ntp = GGML_PAD(cne1, 16);
+                A.resize(ntp * ne00);
+                da.resize(ntp * nbk);
+                y.resize(cne1);
+                out.resize(cne1);
+                for (int64_t t = 0; t < cne1; t++) {
+                    const mmid_row_mapping m = matrix_rows[cur_a * ne12 + t];
+                    y[t] = (const block_q8_g128 *) (wdata + ((m.i1 % ne11) + m.i2 * ne11) * nbw1);
+                }
+                i2_g128_amx_gather(y.data(), (int) cne1, (int) ne00, A.data(), da.data());
+                i2_g128_amx_config();
+                const block_i2_g128x8 * w = (const block_i2_g128x8 *) ((const char *) src0->data + cur_a * nb02);
+                for (int64_t rb = rb0; rb < rb1; rb++) {
+                    for (int64_t t = 0; t < cne1; t++) {
+                        const mmid_row_mapping m = matrix_rows[cur_a * ne12 + t];
+                        out[t] = (float *) ((char *) dst->data + m.i1 * nb1 + m.i2 * nb2) + rb * 16;
+                    }
+                    i2_g128_amx_rows16((int) ne00, w + 2 * rb * nbk, w + (2 * rb + 1) * nbk, A.data(), da.data(), (int) cne1, out.data());
+                }
+                continue;
+            }
+#endif
+            if (g0 >= g1) {
+                continue;
+            }
             const block_i2_g128x8 * w = (const block_i2_g128x8 *) ((const char *) src0->data + cur_a * nb02) + g0 * nbk;
             for (int64_t r = 0; r < cne1; r += 4) {
                 const int na = (int) MIN(4, cne1 - r);
@@ -5467,6 +5750,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
             }
         }
     } else if (cur->type == GGML_TYPE_Q8_0) {
+#if defined(__AVX2__) && (defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__)))
+        // x86 VNNI kernels in arch/x86/repack.cpp
+        if (cur->ne[1] % 4 == 0) {
+            return &q8_0_4x8_q8_0;
+        }
+#endif
         if (ggml_cpu_has_neon() && ggml_cpu_has_matmul_int8()) {
             if (cur->ne[1] % 4 == 0) {
                 return &q8_0_4x8_q8_0;

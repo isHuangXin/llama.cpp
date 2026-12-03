@@ -179,7 +179,8 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
         return it->second;
     }
 
-    ggml_tensor * res = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, list.back(), n_embd, 1, n_tokens), 1e-6f);
+    // the last block reuses its normalization from when it was cur of a mix
+    ggml_tensor * res = list.size() == 1 ? ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, list.back(), n_embd, 1, n_tokens), 1e-6f) : mix_stack({list.back()});
     if (list.size() > 1) {
         res = ggml_concat(ctx0, res, mix_stack(std::vector<ggml_tensor *>(list.begin(), list.end() - 1)), 1);
     }
@@ -188,21 +189,35 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
 }
 
 // attention over the depth: mix the earlier block outputs and cur with learned queries
+// the result does not depend on the order of the states, so the stack of earlier blocks and cur are
+// scored and summed separately instead of being concatenated (which copies the whole stack every mix)
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
-    // [norm(b_n-1), ..., norm(b_0), norm(cur)]
-    ggml_tensor * states = mix_stack({cur});
-    if (!blocks.empty()) {
-        states = ggml_concat(ctx0, mix_stack(blocks), states, 1);
+    ggml_tensor * cur_n = mix_stack({cur});                               // [n_embd, 1, n_tokens]
+    ggml_tensor * stack = blocks.empty() ? nullptr : mix_stack(blocks);   // [n_embd, n_blocks, n_tokens]
+    const int64_t n_q   = query->ne[1];
+
+    // scores [n_states, n_tokens, n_q]: one GEMM over all (state, token) rows, no per-token copy of the queries
+    auto score = [&](ggml_tensor * states) {
+        ggml_tensor * s = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, states, n_embd, states->ne[1]*n_tokens), query);
+        return ggml_reshape_3d(ctx0, s, states->ne[1], n_tokens, n_q);
+    };
+    ggml_tensor * scores = score(cur_n);
+    if (stack) {
+        scores = ggml_concat(ctx0, score(stack), scores, 0);
     }
-
-    // one token needs no copy of the queries
-    ggml_tensor * queries = n_tokens == 1 ? query :
-        ggml_repeat(ctx0, query, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_embd, query->ne[1], n_tokens));
-
-    ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-    return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+    // weighted sum over the depth as outer products: contracting over the (short) depth dim with
+    // mul_mat would need a transposed copy of the states and dot products of only n_blocks values
+    auto wsum = [&](ggml_tensor * states, int64_t offset) {
+        ggml_tensor * w = ggml_view_3d(ctx0, scores, states->ne[1], n_tokens, n_q, scores->nb[1], scores->nb[2], offset*scores->nb[0]);
+        return ggml_out_prod(ctx0, states, ggml_permute(ctx0, w, 1, 2, 0, 3)); // w as [n_q, n_states, n_tokens]
+    };
+    ggml_tensor * out = wsum(cur_n, stack ? stack->ne[1] : 0);
+    if (stack) {
+        out = ggml_add(ctx0, wsum(stack, 0), out);
+    }
+    return out; // [n_embd, n_q, n_tokens]
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -309,7 +324,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, messages, 1, n_embd, n_tokens, messages->nb[1], messages->nb[2], ctrl*messages->nb[0])), n_embd, n_tokens);
+        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -323,7 +338,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
+            inputs[j] = mixed->ne[1] == 1 ? ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens) :
+                ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
         }
     }
 
@@ -373,7 +389,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0), Rcur);
+        // one GEMM over all (head, token) rows; the rows of the bias table are padded to a multiple of 4
+        // (+1 zero row is part of the result) so the CPU sgemm path applies instead of 16-long dot products
+        const int64_t n_bias = layer.attn_rel_bias->ne[1] + 1;
+        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, GGML_PAD(n_bias, 4) - n_bias + 1, 0, 0),
+                ggml_reshape_2d(ctx0, Rcur, Rcur->ne[0], n_head*n_tokens));
+        bias = ggml_view_3d(ctx0, bias, n_bias, n_head, n_tokens, bias->nb[1], bias->nb[1]*n_head, 0);
 
         // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
         bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
