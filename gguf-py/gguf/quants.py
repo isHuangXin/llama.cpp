@@ -747,6 +747,26 @@ class I2_G128(__Quant, qtype=GGMLQuantizationType.I2_G128):
         return (d * qs.astype(np.float32))
 
 
+class I8_G128(__Quant, qtype=GGMLQuantizationType.I8_G128):
+    # same as quantize_row_i8_g128_ref in ggml-quants.c
+    @classmethod
+    def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        amax = np.abs(blocks).max(axis=-1, keepdims=True).astype(np.float32)
+        d_bytes = BF16.quantize_blocks(amax / np.float32(127.0))
+        d = BF16.dequantize_blocks(d_bytes)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            id = np.where(d > 0, np.float32(1.0) / d, np.float32(0.0))
+        qs = np.rint(blocks * id).clip(-128, 127).astype(np.int8)
+        return np.concatenate([d_bytes, qs.view(np.uint8)], axis=-1)
+
+    @classmethod
+    def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
+        d, qs = np.hsplit(blocks, [2])
+        d = BF16.dequantize_blocks(d)
+        qs = qs.view(np.int8).astype(np.float32)
+        return d * qs
+
+
 class MXFP4(__Quant, qtype=GGMLQuantizationType.MXFP4):
     # e2m1 values (doubled)
     # ref: https://www.opencompute.org/documents/ocp-microscaling-formats-mx-v1-0-spec-final-pdf

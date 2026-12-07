@@ -200,6 +200,14 @@ typedef struct {
 } block_i2_g128;
 static_assert(sizeof(block_i2_g128) == sizeof(uint16_t) + QK_I2_G128 / 4, "wrong i2_g128 block size/padding");
 
+// symmetric int8, group 128, bf16 scale (8.125 bpw)
+#define QK_I8_G128 128
+typedef struct {
+    uint16_t d;                  // bf16 scale
+    int8_t   qs[QK_I8_G128];     // quants
+} block_i8_g128;
+static_assert(sizeof(block_i8_g128) == sizeof(uint16_t) + QK_I8_G128, "wrong i8_g128 block size/padding");
+
 #define QK4_0 32
 typedef struct {
     ggml_half d;           // delta

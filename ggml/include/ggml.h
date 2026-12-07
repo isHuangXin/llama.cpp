@@ -263,7 +263,8 @@ extern "C" {
         GGML_TYPE_F8_E4M3 = 43,
         GGML_TYPE_TL2     = 44,
         GGML_TYPE_I2_G128 = 45, // ternary, group 128, bf16 scale
-        GGML_TYPE_COUNT   = 46,
+        GGML_TYPE_I8_G128 = 46, // symmetric int8, group 128, bf16 scale
+        GGML_TYPE_COUNT   = 47,
     };
 
     // [TAG_GGML_PREC]

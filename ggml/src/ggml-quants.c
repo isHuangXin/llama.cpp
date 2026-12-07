@@ -145,6 +145,39 @@ void quantize_row_i2_g128_ref(const float * GGML_RESTRICT x, block_i2_g128 * GGM
     }
 }
 
+// symmetric int8, group 128, bf16 scale (8.125 bpw)
+void quantize_row_i8_g128_ref(const float * GGML_RESTRICT x, block_i8_g128 * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_I8_G128;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float * xb = x + i*qk;
+
+        float amax = 0.0f;
+        for (int j = 0; j < qk; j++) {
+            const float v = fabsf(xb[j]);
+            if (amax < v) {
+                amax = v;
+            }
+        }
+
+        const ggml_bf16_t d_bf16 = GGML_FP32_TO_BF16(amax / 127.0f);
+        const float d  = GGML_BF16_TO_FP32(d_bf16);
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+
+        y[i].d = d_bf16.bits;
+
+        for (int j = 0; j < qk; j++) {
+            int v = (int) nearbyintf(xb[j] * id);
+            v = v < -128 ? -128 : (v > 127 ? 127 : v);
+            y[i].qs[j] = (int8_t) v;
+        }
+    }
+}
+
 // reference implementation for deterministic creation of model files
 void quantize_row_q4_0_ref(const float * GGML_RESTRICT x, block_q4_0 * GGML_RESTRICT y, int64_t k) {
     static const int qk = QK4_0;
@@ -511,6 +544,22 @@ void dequantize_row_i2_g128(const block_i2_g128 * GGML_RESTRICT x, float * GGML_
         for (int j = 0; j < qk; ++j) {
             const int q = (x[i].qs[j % 32] >> (2 * (j / 32))) & 3;
             y[i*qk + j] = (q - 1) * d;
+        }
+    }
+}
+
+void dequantize_row_i8_g128(const block_i8_g128 * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
+    static const int qk = QK_I8_G128;
+
+    assert(k % qk == 0);
+
+    const int nb = k / qk;
+
+    for (int i = 0; i < nb; i++) {
+        const float d = GGML_BF16_TO_FP32((ggml_bf16_t){ x[i].d });
+
+        for (int j = 0; j < qk; ++j) {
+            y[i*qk + j] = x[i].qs[j] * d;
         }
     }
 }
@@ -2195,6 +2244,12 @@ size_t quantize_i2_g128(const float * GGML_RESTRICT src, void * GGML_RESTRICT ds
     GGML_UNUSED(quant_weights);
     quantize_row_i2_g128_ref(src, dst, nrow*n_per_row);
     return nrow * ggml_row_size(GGML_TYPE_I2_G128, n_per_row);
+}
+
+size_t quantize_i8_g128(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
+    GGML_UNUSED(quant_weights);
+    quantize_row_i8_g128_ref(src, dst, nrow*n_per_row);
+    return nrow * ggml_row_size(GGML_TYPE_I8_G128, n_per_row);
 }
 
 size_t quantize_q4_0(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * quant_weights) {
@@ -5697,6 +5752,15 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_I2_G128:
             {
                 const block_i2_g128 * q = (const block_i2_g128 *) data;
+                for (size_t i = 0; i < nb; ++i) {
+                    if (!validate_float(GGML_BF16_TO_FP32((ggml_bf16_t){ q[i].d }), i)) {
+                        return false;
+                    }
+                }
+            } break;
+        case GGML_TYPE_I8_G128:
+            {
+                const block_i8_g128 * q = (const block_i8_g128 *) data;
                 for (size_t i = 0; i < nb; ++i) {
                     if (!validate_float(GGML_BF16_TO_FP32((ggml_bf16_t){ q[i].d }), i)) {
                         return false;
