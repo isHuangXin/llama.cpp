@@ -148,17 +148,27 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
 #if defined(__AVX512BF16__)
     __m512 c1 = _mm512_setzero_ps();
     __m512 c2 = _mm512_setzero_ps();
-    for (; i + 64 <= n; i += 64) {
+    __m512 c3 = _mm512_setzero_ps();
+    __m512 c4 = _mm512_setzero_ps();
+    for (; i + 128 <= n; i += 128) {
         // weight rows are streamed: prefetch ~2 KB ahead, past the row end too
-        _mm_prefetch((const char *) (x + i) + 2048, _MM_HINT_T0);
-        _mm_prefetch((const char *) (x + i) + 2048 + 64, _MM_HINT_T0);
-        c1 = _mm512_dpbf16_ps(c1, m512bh(_mm512_loadu_si512((x + i))),
-                             m512bh(_mm512_loadu_si512((y + i))));
-        c2 = _mm512_dpbf16_ps(c2, m512bh(_mm512_loadu_si512((x + i + 32))),
-                             m512bh(_mm512_loadu_si512((y + i + 32))));
+        _mm_prefetch((const char *) (x + i) + 2048,       _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i) + 2048 +  64, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i) + 2048 + 128, _MM_HINT_T0);
+        _mm_prefetch((const char *) (x + i) + 2048 + 192, _MM_HINT_T0);
+        c1 = _mm512_dpbf16_ps(c1, m512bh(_mm512_loadu_si512((x + i     ))), m512bh(_mm512_loadu_si512((y + i     ))));
+        c2 = _mm512_dpbf16_ps(c2, m512bh(_mm512_loadu_si512((x + i + 32))), m512bh(_mm512_loadu_si512((y + i + 32))));
+        c3 = _mm512_dpbf16_ps(c3, m512bh(_mm512_loadu_si512((x + i + 64))), m512bh(_mm512_loadu_si512((y + i + 64))));
+        c4 = _mm512_dpbf16_ps(c4, m512bh(_mm512_loadu_si512((x + i + 96))), m512bh(_mm512_loadu_si512((y + i + 96))));
     }
-    sumf += (ggml_float)_mm512_reduce_add_ps(c1);
-    sumf += (ggml_float)_mm512_reduce_add_ps(c2);
+    for (; i + 64 <= n; i += 64) {
+        c1 = _mm512_dpbf16_ps(c1, m512bh(_mm512_loadu_si512((x + i     ))), m512bh(_mm512_loadu_si512((y + i     ))));
+        c2 = _mm512_dpbf16_ps(c2, m512bh(_mm512_loadu_si512((x + i + 32))), m512bh(_mm512_loadu_si512((y + i + 32))));
+    }
+    for (; i + 32 <= n; i += 32) {
+        c1 = _mm512_dpbf16_ps(c1, m512bh(_mm512_loadu_si512((x + i))), m512bh(_mm512_loadu_si512((y + i))));
+    }
+    sumf += (ggml_float) _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(c1, c2), _mm512_add_ps(c3, c4)));
 
 #elif defined(__AVX512F__)
 #define LOAD(p) _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i *)(p))), 16))

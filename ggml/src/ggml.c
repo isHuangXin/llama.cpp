@@ -1126,6 +1126,15 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "SITU",
+    "LOOP_CTRL_NORM",
+    "LOOP_CTRL_MIX",
+    "L2_CLIP",
+    "ATTN_RES_MIX",
+    "SHORT_CONV_RES",
+    "MOE_WEIGHTED_SUM",
+    "MOE_TOPK_IDS",
+    "MOE_TOPK_WEIGHTS",
 
     "UNARY",
 
@@ -1147,7 +1156,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1243,6 +1252,15 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "situ(gate, up)",
+    "loop_ctrl_norm(cur, msg)",
+    "loop_ctrl_mix(cur, msg, gate, gain, forget)",
+    "l2_clip(x, scale, tau)",
+    "attn_res_mix(cur, query, stack)",
+    "short_conv_res(x, w, cur, dyn)",
+    "moe_weighted_sum(exps, weights)",
+    "moe_topk_ids(logits, bias)",
+    "moe_topk_weights(logits, ids)",
 
     "unary(x)",
 
@@ -1264,7 +1282,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 110, "GGML_OP_COUNT != 110");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5737,6 +5755,15 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2]) {
         return false;
     }
+    if (a->src[8]) {
+        const struct ggml_tensor * rel_bias = a->src[8];
+        if (rel_bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(rel_bias) || !ggml_is_matrix(rel_bias)) {
+            return false;
+        }
+        if (rel_bias->ne[0] != bias->ne[0]) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -5747,6 +5774,19 @@ void ggml_flash_attn_ext_set_bias(
     GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
     a->src[6] = bias;
     a->src[7] = bias_idxs;
+    a->src[8] = NULL;
+    GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
+}
+
+void ggml_flash_attn_ext_set_rel_bias(
+        struct ggml_tensor * a,
+        struct ggml_tensor * rel_q,
+        struct ggml_tensor * bias_idxs,
+        struct ggml_tensor * rel_bias) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    a->src[6] = rel_q;
+    a->src[7] = bias_idxs;
+    a->src[8] = rel_bias;
     GGML_ASSERT(ggml_flash_attn_ext_set_bias_validate(a));
 }
 
@@ -6901,6 +6941,216 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_situ_split(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * up,
+        float                 beta,
+        float                 lb) {
+    GGML_ASSERT(gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(gate, up));
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, gate->ne);
+
+    ggml_set_op_params_f32(result, 0, beta);
+    ggml_set_op_params_f32(result, 1, lb);
+
+    result->op     = GGML_OP_SITU;
+    result->src[0] = gate;
+    result->src[1] = up;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_loop_ctrl_norm(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * message,
+        float                 eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(cur, message));
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * cur->ne[0], cur->ne[1]);
+
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_LOOP_CTRL_NORM;
+    result->src[0] = cur;
+    result->src[1] = message;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_loop_ctrl_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * message,
+        struct ggml_tensor  * gate,
+        struct ggml_tensor  * ctrl_gain,
+        struct ggml_tensor  * ctrl_forget) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && message->type == GGML_TYPE_F32 && gate->type == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_are_same_shape(cur, message));
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(gate->ne[1] == cur->ne[1] && gate->ne[2] == 1 && gate->ne[3] == 1);
+    GGML_ASSERT(ctrl_gain->ne[0] == gate->ne[0] && ctrl_gain->ne[1] == cur->ne[0]);
+    GGML_ASSERT(ctrl_forget->ne[0] == gate->ne[0] && ctrl_forget->ne[1] == cur->ne[0]);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
+
+    result->op     = GGML_OP_LOOP_CTRL_MIX;
+    result->src[0] = cur;
+    result->src[1] = message;
+    result->src[2] = gate;
+    result->src[3] = ctrl_gain;
+    result->src[4] = ctrl_forget;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_l2_clip(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * scale,
+        struct ggml_tensor  * tau,
+        float                 threshold) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[3] == 1);
+    GGML_ASSERT(threshold > 0.0f);
+    if (scale) {
+        GGML_ASSERT(scale->type == GGML_TYPE_F32 && scale->ne[0] == x->ne[0] && scale->ne[1] == x->ne[1] && scale->ne[2] == 1 && scale->ne[3] == 1);
+    }
+    if (tau) {
+        GGML_ASSERT(tau->type == GGML_TYPE_F32 && tau->ne[0] == 1 && tau->ne[1] == 1 && tau->ne[2] == x->ne[2] && tau->ne[3] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor(ctx, GGML_TYPE_F32, GGML_MAX_DIMS, x->ne);
+    ggml_set_op_params_f32(result, 0, threshold);
+
+    result->op     = GGML_OP_L2_CLIP;
+    result->src[0] = x;
+    result->src[1] = scale;
+    result->src[2] = tau;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_attn_res_mix(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * query,
+        struct ggml_tensor  * stack,
+        float                 eps) {
+    GGML_ASSERT(cur->type == GGML_TYPE_F32 && query->type == GGML_TYPE_F32);
+    GGML_ASSERT(cur->ne[2] == 1 && cur->ne[3] == 1);
+    GGML_ASSERT(query->ne[0] == cur->ne[0] && query->ne[2] == 1 && query->ne[3] == 1);
+    if (stack) {
+        GGML_ASSERT(stack->type == GGML_TYPE_F32);
+        GGML_ASSERT(stack->ne[0] == cur->ne[0] && stack->ne[2] == cur->ne[1] && stack->ne[3] == 1);
+    }
+
+    // output layout: [n_embd, n_tokens, n_q] so each query slice [n_embd, n_tokens] is contiguous
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1], query->ne[1]);
+    ggml_set_op_params_f32(result, 0, eps);
+
+    result->op     = GGML_OP_ATTN_RES_MIX;
+    result->src[0] = cur;
+    result->src[1] = query;
+    result->src[2] = stack;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_short_conv_res(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * x,
+        struct ggml_tensor  * weight,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * dynamic,
+        float                 scale) {
+    GGML_ASSERT(x->type == GGML_TYPE_F32 && weight->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32);
+    GGML_ASSERT(x->ne[1] == cur->ne[0] && weight->ne[1] == cur->ne[0]);
+    const int64_t n_conv = weight->ne[0];
+    const int64_t n_seqs = x->ne[2];
+    GGML_ASSERT(n_seqs > 0 && cur->ne[1] % n_seqs == 0 && cur->ne[2] == 1 && cur->ne[3] == 1);
+    const int64_t n_seq_tokens = cur->ne[1] / n_seqs;
+    // x may be either full concatenated [n_conv - 1 + n_seq_tokens, nr, n_seqs] or past-only [n_conv - 1, nr, n_seqs]
+    GGML_ASSERT(x->ne[0] == (n_conv - 1) || x->ne[0] == (n_conv - 1 + n_seq_tokens));
+    if (dynamic) {
+        GGML_ASSERT(dynamic->type == GGML_TYPE_F32 && dynamic->ne[0] % n_conv == 0 && dynamic->ne[1] == cur->ne[1]);
+        GGML_ASSERT(cur->ne[0] % (dynamic->ne[0] / n_conv) == 0);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, cur->ne[0], cur->ne[1]);
+    ggml_set_op_params_f32(result, 0, scale);
+
+    result->op     = GGML_OP_SHORT_CONV_RES;
+    result->src[0] = x;
+    result->src[1] = weight;
+    result->src[2] = cur;
+    result->src[3] = dynamic;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_weighted_sum(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * experts,
+        struct ggml_tensor  * weights) {
+    GGML_ASSERT(experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32);
+    GGML_ASSERT(experts->ne[3] == 1 && weights->ne[0] == 1 && weights->ne[1] == experts->ne[1] && weights->ne[2] == experts->ne[2] && weights->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, experts->ne[0], experts->ne[2]);
+
+    result->op     = GGML_OP_MOE_WEIGHTED_SUM;
+    result->src[0] = experts;
+    result->src[1] = weights;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_topk_ids(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * bias,
+        int32_t               k) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && logits->ne[2] == 1 && logits->ne[3] == 1);
+    GGML_ASSERT(k > 0 && k <= logits->ne[0]);
+    if (bias) {
+        GGML_ASSERT(bias->type == GGML_TYPE_F32 && bias->ne[0] == logits->ne[0] && bias->ne[1] == 1);
+    }
+
+    struct ggml_tensor * result = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, k, logits->ne[1]);
+    ggml_set_op_params_i32(result, 0, k);
+
+    result->op     = GGML_OP_MOE_TOPK_IDS;
+    result->src[0] = logits;
+    result->src[1] = bias;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_moe_topk_weights(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * logits,
+        struct ggml_tensor  * ids,
+        float                 eps,
+        float                 w_scale,
+        bool                  norm_w) {
+    GGML_ASSERT(logits->type == GGML_TYPE_F32 && ids->type == GGML_TYPE_I32);
+    GGML_ASSERT(logits->ne[1] == ids->ne[1] && logits->ne[2] == 1 && ids->ne[2] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, ids->ne[0], ids->ne[1]);
+    ggml_set_op_params_f32(result, 0, eps);
+    ggml_set_op_params_f32(result, 1, w_scale);
+    ggml_set_op_params_i32(result, 2, norm_w ? 1 : 0);
+
+    result->op     = GGML_OP_MOE_TOPK_WEIGHTS;
+    result->src[0] = logits;
+    result->src[1] = ids;
 
     return result;
 }

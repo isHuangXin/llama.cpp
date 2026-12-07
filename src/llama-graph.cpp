@@ -2408,6 +2408,34 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(logits, "ffn_moe_logits_biased", il);
     }
 
+    ggml_backend_buffer_type_t moe_down_buft = down_exps->buffer ? ggml_backend_buffer_get_type(down_exps->buffer) : nullptr;
+    ggml_backend_dev_t         moe_down_dev  = moe_down_buft ? ggml_backend_buft_get_device(moe_down_buft) : nullptr;
+    const bool is_cpu_moe = down_exps->buffer && (
+        ggml_backend_buffer_is_host(down_exps->buffer) ||
+        (moe_down_dev && ggml_backend_dev_type(moe_down_dev) == GGML_BACKEND_DEVICE_TYPE_CPU));
+
+    const bool use_fused_cpu_router =
+        is_cpu_moe &&
+        gating_op == LLAMA_EXPERT_GATING_FUNC_TYPE_SIGMOID &&
+        selected_experts_in == nullptr &&
+        hparams.n_expert_groups <= 1 &&
+        arch != LLM_ARCH_LLAMA4 &&
+        arch != LLM_ARCH_GROVEMOE &&
+        arch != LLM_ARCH_DEEPSEEK41 &&
+        logits->type == GGML_TYPE_F32 &&
+        (exp_probs_b == nullptr || exp_probs_b->type == GGML_TYPE_F32) &&
+        (!norm_w || hparams.expert_weights_norm_eps > 0.0f);
+
+    ggml_tensor * selected_experts = selected_experts_in;
+    ggml_tensor * weights = nullptr;
+
+    if (use_fused_cpu_router) {
+        const float scale_val = (w_scale != 0.0f) ? w_scale : 1.0f;
+        selected_experts = ggml_moe_topk_ids(ctx0, logits, exp_probs_b, n_expert_used);
+        cb(selected_experts, "ffn_moe_topk", il);
+        weights = ggml_moe_topk_weights(ctx0, logits, selected_experts, hparams.expert_weights_norm_eps, scale_val, norm_w);
+        cb(weights, "ffn_moe_weights", il);
+    } else {
     ggml_tensor * probs = nullptr;
     switch (gating_op) {
         case LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX:
@@ -2476,7 +2504,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     }
 
     // select experts
-    ggml_tensor * selected_experts = selected_experts_in;
     if (selected_experts == nullptr) {
         selected_experts = ggml_argsort_top_k(ctx0, selection_probs, n_expert_used); // [n_expert_used, n_tokens]
         cb(selected_experts->src[0], "ffn_moe_argsort", il);
@@ -2492,7 +2519,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         probs = ggml_reshape_3d(ctx0, probs, 1, n_expert, n_tokens);
     }
 
-    ggml_tensor * weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
+    weights = ggml_get_rows(ctx0, probs, selected_experts); // [1, n_expert_used, n_tokens]
     cb(weights, "ffn_moe_weights", il);
 
 
@@ -2528,6 +2555,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
         cb(weights, "ffn_moe_weights_scaled", il);
+    }
     }
 
     //call early so that topk-moe can be used
@@ -2646,12 +2674,21 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                     const float beta = hparams.situ_beta;
                     const float lb   = hparams.situ_linear_beta;
 
-                    ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
-                    act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
-                    if (lb > 0.0f) {
-                        up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                    ggml_backend_buffer_type_t down_buft = down_exps->buffer ? ggml_backend_buffer_get_type(down_exps->buffer) : nullptr;
+                    ggml_backend_dev_t         down_dev  = down_buft ? ggml_backend_buft_get_device(down_buft) : nullptr;
+                    const bool is_cpu_exps = down_exps->buffer && (
+                        ggml_backend_buffer_is_host(down_exps->buffer) ||
+                        (down_dev && ggml_backend_dev_type(down_dev) == GGML_BACKEND_DEVICE_TYPE_CPU));
+                    if (is_cpu_exps) {
+                        cur = ggml_situ_split(ctx0, cur, up, beta, lb);
+                    } else {
+                        ggml_tensor * act = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, cur, 1.0f/beta)), beta);
+                        act = ggml_mul(ctx0, act, ggml_sigmoid(ctx0, cur));
+                        if (lb > 0.0f) {
+                            up = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, up, 1.0f/lb)), lb);
+                        }
+                        cur = ggml_mul(ctx0, act, up);
                     }
-                    cur = ggml_mul(ctx0, act, up);
                     cb(cur, "ffn_moe_situ", il);
                 } break;
             case LLM_FFN_GELU:
@@ -2733,6 +2770,17 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(experts, "ffn_moe_post_exp_norm", il);
     }
 
+    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
+
+    if (is_cpu_moe && !weight_before_ffn && n_expert_used_il > 1 &&
+        experts->type == GGML_TYPE_F32 && weights->type == GGML_TYPE_F32 &&
+        experts->ne[1] == (int64_t) n_expert_used_il) {
+        ggml_tensor * moe_out = ggml_moe_weighted_sum(ctx0, experts, weights);
+        ggml_build_forward_expand(gf, moe_out);
+        cb(moe_out, "ffn_moe_out", il);
+        return moe_out;
+    }
+
     if (!weight_before_ffn) {
         experts = ggml_mul(ctx0, experts, weights);
         cb(experts, "ffn_moe_weighted", il);
@@ -2748,7 +2796,6 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
 
@@ -3157,7 +3204,8 @@ ggml_tensor * llm_graph_context::build_attn_mha(
                float   kq_scale,
                  int   il,
          ggml_tensor * k_scale,
-         ggml_tensor * v_scale) const {
+         ggml_tensor * v_scale,
+         ggml_tensor * rel_bias) const {
     const bool v_trans = v->nb[1] > v->nb[2];
 
     // split the batch into streams if needed
@@ -3205,7 +3253,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
         res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
 
-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+        if (rel_bias) {
+            ggml_flash_attn_ext_set_rel_bias(cur, bias, bias_idxs, rel_bias);
+        } else {
+            ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+        }
         ggml_flash_attn_ext_set_sinks(cur, sinks);
         GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
@@ -3740,7 +3792,8 @@ static ggml_tensor * build_attn_iswa_impl(
             float     kq_scale,
             int       il,
         ggml_tensor * bias = nullptr,
-        ggml_tensor * bias_idxs = nullptr) {
+        ggml_tensor * bias_idxs = nullptr,
+        ggml_tensor * rel_bias = nullptr) {
     ggml_context * ctx0 = gctx.ctx0;
     ggml_cgraph  * gf   = gctx.gf;
 
@@ -3807,7 +3860,7 @@ static ggml_tensor * build_attn_iswa_impl(
     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
 
     ggml_tensor * cur = gctx.build_attn_mha(q, k, v, kq_mask, kv_rows, bias, bias_idxs, sinks, v_mla, 0, kq_scale, il,
-            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il));
+            mctx_cur->get_k_scale(il), mctx_cur->get_v_scale(il), rel_bias);
     gctx.cb(cur, "kqv_out", il);
 
     if (v_rot) {
@@ -4493,7 +4546,8 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * bias,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+        ggml_tensor * rel_bias) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
@@ -4504,7 +4558,7 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * bias_idxs = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
 
     return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, q_cur, k_cur, v_cur, attn_mask.raw, nullptr,
-            sinks, nullptr, kq_scale, il, bias, bias_idxs);
+            sinks, nullptr, kq_scale, il, bias, bias_idxs, rel_bias);
 }
 
 void llm_graph_context::build_dense_out(

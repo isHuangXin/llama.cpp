@@ -616,30 +616,22 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #else
     int n_passed = atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed);
 
-    // enter barrier (full seq-cst fence)
-    int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_seq_cst);
+    // enter barrier (acq_rel ensures prior writes are visible before releasing the barrier)
+    int n_barrier = atomic_fetch_add_explicit(&tp->n_barrier, 1, memory_order_acq_rel);
 
     if (n_barrier == (n_threads - 1)) {
         // last thread
         atomic_store_explicit(&tp->n_barrier, 0, memory_order_relaxed);
 
-        // exit barrier (full seq-cst fence)
-        atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_seq_cst);
+        // exit barrier (release publishes all threads' writes to waiters)
+        atomic_fetch_add_explicit(&tp->n_barrier_passed, 1, memory_order_release);
         return;
     }
 
-    // wait for other threads
-    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_relaxed) == n_passed) {
+    // wait for other threads (acquire pairs with release above, avoids redundant mfence on x86)
+    while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == n_passed) {
         ggml_thread_cpu_relax();
     }
-
-    // exit barrier (full seq-cst fence)
-    // TSAN doesn't support standalone fence yet, we use a dummy read-modify-write instead
-    #ifdef GGML_TSAN_ENABLED
-    atomic_fetch_add_explicit(&tp->n_barrier_passed, 0, memory_order_seq_cst);
-    #else
-    atomic_thread_fence(memory_order_seq_cst);
-    #endif
 #endif
 }
 
@@ -2448,6 +2440,42 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_top_k_mask(params, tensor);
             } break;
+        case GGML_OP_SITU:
+            {
+                ggml_compute_forward_situ(params, tensor);
+            } break;
+        case GGML_OP_LOOP_CTRL_NORM:
+            {
+                ggml_compute_forward_loop_ctrl_norm(params, tensor);
+            } break;
+        case GGML_OP_LOOP_CTRL_MIX:
+            {
+                ggml_compute_forward_loop_ctrl_mix(params, tensor);
+            } break;
+        case GGML_OP_L2_CLIP:
+            {
+                ggml_compute_forward_l2_clip(params, tensor);
+            } break;
+        case GGML_OP_ATTN_RES_MIX:
+            {
+                ggml_compute_forward_attn_res_mix(params, tensor);
+            } break;
+        case GGML_OP_SHORT_CONV_RES:
+            {
+                ggml_compute_forward_short_conv_res(params, tensor);
+            } break;
+        case GGML_OP_MOE_WEIGHTED_SUM:
+            {
+                ggml_compute_forward_moe_weighted_sum(params, tensor);
+            } break;
+        case GGML_OP_MOE_TOPK_IDS:
+            {
+                ggml_compute_forward_moe_topk_ids(params, tensor);
+            } break;
+        case GGML_OP_MOE_TOPK_WEIGHTS:
+            {
+                ggml_compute_forward_moe_topk_weights(params, tensor);
+            } break;
         case GGML_OP_MAP_CUSTOM1:
             {
                 ggml_compute_forward_map_custom1(params, tensor);
@@ -2631,6 +2659,15 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
         case GGML_OP_TOP_K_MASK:
+        case GGML_OP_SITU:
+        case GGML_OP_LOOP_CTRL_NORM:
+        case GGML_OP_LOOP_CTRL_MIX:
+        case GGML_OP_L2_CLIP:
+        case GGML_OP_ATTN_RES_MIX:
+        case GGML_OP_SHORT_CONV_RES:
+        case GGML_OP_MOE_WEIGHTED_SUM:
+        case GGML_OP_MOE_TOPK_IDS:
+        case GGML_OP_MOE_TOPK_WEIGHTS:
             {
                 n_tasks = n_threads;
             } break;
@@ -3450,7 +3487,80 @@ static int ggml_cpu_try_fuse_ops(
         }
     }
 
+    if (node->op == GGML_OP_UNARY && ggml_get_unary_op(node) == GGML_UNARY_OP_SIGMOID) {
+        const enum ggml_op fuse_ops[] = { GGML_OP_UNARY, GGML_OP_MUL };
+        if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+            struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+            const struct ggml_tensor * other = (mul_node->src[0] == node)
+                ? mul_node->src[1] : mul_node->src[0];
+            if (node->src[0]->type == GGML_TYPE_F32 &&
+                mul_node->type     == GGML_TYPE_F32 &&
+                other->type        == GGML_TYPE_F32 &&
+                ggml_are_same_shape(other, node) &&
+                ggml_is_contiguous(node->src[0]) &&
+                ggml_is_contiguous(other) &&
+                ggml_is_contiguous(mul_node)) {
+
+                ggml_compute_forward_sigmoid_mul_fused(params, node, mul_node);
+                return 1;
+            }
+        }
+    }
+
+    if (node->op == GGML_OP_MOE_TOPK_IDS && node_n + 1 < cgraph->n_nodes) {
+        struct ggml_tensor * next = cgraph->nodes[node_n + 1];
+        if (next->op == GGML_OP_MOE_TOPK_WEIGHTS &&
+            (next->flags & GGML_TENSOR_FLAG_COMPUTE) != 0 &&
+            next->src[0] == node->src[0] &&
+            next->src[1] == node) {
+            ggml_compute_forward_moe_topk_fused(params, node, next);
+            return 1;
+        }
+    }
+
     return 0;
+}
+
+static inline bool ggml_cpu_is_tiny_1t_op(const struct ggml_tensor * node) {
+    if (node->extra != NULL) {
+        return false;
+    }
+    switch (node->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_SCALE:
+        case GGML_OP_CLAMP:
+        case GGML_OP_FILL:
+        case GGML_OP_UNARY:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_L2_NORM:
+        case GGML_OP_L2_CLIP:
+        case GGML_OP_ATTN_RES_MIX:
+        case GGML_OP_SHORT_CONV_RES:
+        case GGML_OP_LOOP_CTRL_NORM:
+        case GGML_OP_MOE_TOPK_IDS:
+        case GGML_OP_MOE_TOPK_WEIGHTS:
+        case GGML_OP_CONCAT:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_CONT:
+        case GGML_OP_GET_ROWS:
+            return ggml_nelements(node) <= 12288;
+        case GGML_OP_MOE_WEIGHTED_SUM:
+            return node->src[0]->ne[2] == 1 && ggml_nelements(node) <= 12288;
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+            return !ggml_is_quantized(node->type) &&
+                   !ggml_is_quantized(node->src[0]->type) &&
+                   ggml_nelements(node) <= 12288;
+        case GGML_OP_SET_ROWS:
+            return ggml_nelements(node->src[0]) <= 12288;
+        default:
+            return false;
+    }
 }
 
 static thread_ret_t ggml_graph_compute_thread(void * data) {
@@ -3491,6 +3601,49 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+
+        // Batch consecutive truly tiny ops (<= 512 elems, e.g. router/scalars) on thread 0
+        if (params.nth > 1 && cplan->abort_callback == NULL && ggml_cpu_is_tiny_1t_op(node) && ggml_nelements(node) <= 512) {
+            int run_end = node_n;
+            int n_tiny  = 1;
+            for (int j = node_n + 1; j < cgraph->n_nodes; ++j) {
+                struct ggml_tensor * cand = cgraph->nodes[j];
+                if (ggml_op_is_empty(cand->op) || (cand->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                    run_end = j;
+                    continue;
+                }
+                if (ggml_cpu_is_tiny_1t_op(cand) && ggml_nelements(cand) <= 512) {
+                    run_end = j;
+                    n_tiny++;
+                    continue;
+                }
+                break;
+            }
+            if (n_tiny >= 2) {
+                if (state->ith == 0) {
+                    struct ggml_compute_params params_1t = params;
+                    params_1t.ith = 0;
+                    params_1t.nth = 1;
+                    for (int k = node_n; k <= run_end; ++k) {
+                        struct ggml_tensor * kn = cgraph->nodes[k];
+                        if (ggml_op_is_empty(kn->op) || (kn->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+                            continue;
+                        }
+                        const int nf = (k < run_end) ? ggml_cpu_try_fuse_ops(cgraph, k, &params_1t, cplan) : 0;
+                        if (nf > 0) {
+                            k += nf;
+                        } else {
+                            ggml_compute_forward(&params_1t, kn);
+                        }
+                    }
+                }
+                node_n = run_end;
+                if (node_n + 1 < cgraph->n_nodes) {
+                    ggml_barrier(state->threadpool);
+                }
+                continue;
+            }
         }
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time

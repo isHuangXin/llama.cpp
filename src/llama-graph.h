@@ -1360,7 +1360,8 @@ struct llm_graph_context {
                   float   kq_scale,
                     int   il,
             ggml_tensor * k_scale = nullptr,
-            ggml_tensor * v_scale = nullptr) const;
+            ggml_tensor * v_scale = nullptr,
+            ggml_tensor * rel_bias = nullptr) const;
 
     llm_graph_input_attn_no_cache * build_attn_inp_no_cache() const;
 
@@ -1566,9 +1567,10 @@ struct llm_graph_context {
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
             ggml_tensor * bias, // [n_bins, n_head_q, n_tokens] or [n_kv, n_tokens, n_head_kv, n_stream]
-            ggml_tensor * sinks, // [n_head_q]
+            ggml_tensor * sinks, // [n_head_q] or [n_head_q, n_tokens]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+            ggml_tensor * rel_bias = nullptr) const;
 
     //
     // pooling

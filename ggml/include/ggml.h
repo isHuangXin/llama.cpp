@@ -420,6 +420,15 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_SITU,
+        GGML_OP_LOOP_CTRL_NORM,
+        GGML_OP_LOOP_CTRL_MIX,
+        GGML_OP_L2_CLIP,
+        GGML_OP_ATTN_RES_MIX,
+        GGML_OP_SHORT_CONV_RES,
+        GGML_OP_MOE_WEIGHTED_SUM,
+        GGML_OP_MOE_TOPK_IDS,
+        GGML_OP_MOE_TOPK_WEIGHTS,
 
         GGML_OP_UNARY,
 
@@ -2332,6 +2341,13 @@ extern "C" {
             struct ggml_tensor * bias,
             struct ggml_tensor * bias_idxs);
 
+    // Factored relative-position bias: dot(rel_q[:, head, query], rel_bias[:, idx]) if idx < rel_bias->ne[1], else 0.
+    GGML_API void ggml_flash_attn_ext_set_rel_bias(
+            struct ggml_tensor * a,
+            struct ggml_tensor * rel_q,
+            struct ggml_tensor * bias_idxs,
+            struct ggml_tensor * rel_bias);
+
     GGML_DEPRECATED(GGML_API bool ggml_flash_attn_ext_has_indexed_bias(const struct ggml_tensor * a),
             "use ggml_flash_attn_ext_bias_is_indexed instead");
 
@@ -2599,6 +2615,82 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // fused SiTU activation: beta*tanh(gate/beta)*sigmoid(gate) * (lb > 0 ? lb*tanh(up/lb) : up)
+    GGML_API struct ggml_tensor * ggml_situ_split(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * up,
+            float                 beta,
+            float                 lb);
+
+    // fused [rms_norm(cur, eps); rms_norm(message, eps)] -> [2*n_embd, n_tokens]
+    GGML_API struct ggml_tensor * ggml_loop_ctrl_norm(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * message,
+            float                 eps);
+
+    // fused cur*(1 - tanh(ctrl_forget @ gate)) + message*tanh(ctrl_gain @ gate)
+    GGML_API struct ggml_tensor * ggml_loop_ctrl_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * message,
+            struct ggml_tensor  * gate,
+            struct ggml_tensor  * ctrl_gain,
+            struct ggml_tensor  * ctrl_forget);
+
+    // fused per-row L2 clip: y = (x * scale) * (threshold / max(||x * scale||_2, threshold)) * tau
+    // scale [ne0, ne1] and tau [1, 1, ne2] are optional (may be NULL)
+    GGML_API struct ggml_tensor * ggml_l2_clip(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * scale,
+            struct ggml_tensor  * tau,
+            float                 threshold);
+
+    // fused depth attention mix: softmax([stack; rms_norm(cur, eps)] @ query / sqrt(n_embd)) weighted sum
+    // output shape: [n_embd, n_tokens, n_q] (each query slice contiguous)
+    // stack [n_embd, n_blocks, n_tokens] is optional (may be NULL when n_blocks == 0)
+    GGML_API struct ggml_tensor * ggml_attn_res_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * query,
+            struct ggml_tensor  * stack,
+            float                 eps);
+
+    // fused causal short-conv + optional dynamic taps + residual add + scale:
+    // dst = (cur + ssm_conv(x, weight) + dynamic_conv(x, dynamic)) * scale
+    // dynamic [n_conv * n_heads, n_tokens] is optional (may be NULL)
+    GGML_API struct ggml_tensor * ggml_short_conv_res(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * x,
+            struct ggml_tensor  * weight,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * dynamic,
+            float                 scale);
+
+    // fused MoE expert weighting + reduction: dst[d, t] = sum_{k=0}^{K-1} experts[d, k, t] * weights[0, k, t]
+    GGML_API struct ggml_tensor * ggml_moe_weighted_sum(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * experts,
+            struct ggml_tensor  * weights);
+
+    // fused MoE sigmoid router top-k indices: top-k of sigmoid(logits) + bias -> I32 [k, n_tokens]
+    GGML_API struct ggml_tensor * ggml_moe_topk_ids(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * bias,
+            int32_t               k);
+
+    // fused MoE sigmoid router top-k weights: gather sigmoid(logits) at ids, optional norm + scale -> F32 [1, k, n_tokens]
+    GGML_API struct ggml_tensor * ggml_moe_topk_weights(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * logits,
+            struct ggml_tensor  * ids,
+            float                 eps,
+            float                 w_scale,
+            bool                  norm_w);
 
     // custom operators
 

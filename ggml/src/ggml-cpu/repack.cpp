@@ -5007,7 +5007,112 @@ static_assert(sizeof(block_q8_g128) == 4 * sizeof(block_q8_0), "wrong block_q8_g
 
 static void quantize_row_q8_g128(const float * GGML_RESTRICT x, block_q8_g128 * GGML_RESTRICT y, int64_t k) {
     assert(k % QK_I2_G128 == 0);
-    for (int64_t i = 0; i < k / QK_I2_G128; i++, x += QK_I2_G128) {
+    const int64_t nb = k / QK_I2_G128;
+#if defined(__AVX512F__) && defined(__AVX512BW__)
+    const __m512 sign_mask = _mm512_set1_ps(-0.0f);
+    for (int64_t i = 0; i < nb; i++, x += QK_I2_G128) {
+        __m512 v0 = _mm512_loadu_ps(x +   0);
+        __m512 v1 = _mm512_loadu_ps(x +  16);
+        __m512 v2 = _mm512_loadu_ps(x +  32);
+        __m512 v3 = _mm512_loadu_ps(x +  48);
+        __m512 v4 = _mm512_loadu_ps(x +  64);
+        __m512 v5 = _mm512_loadu_ps(x +  80);
+        __m512 v6 = _mm512_loadu_ps(x +  96);
+        __m512 v7 = _mm512_loadu_ps(x + 112);
+
+        __m512 m0 = _mm512_max_ps(_mm512_andnot_ps(sign_mask, v0), _mm512_andnot_ps(sign_mask, v1));
+        __m512 m1 = _mm512_max_ps(_mm512_andnot_ps(sign_mask, v2), _mm512_andnot_ps(sign_mask, v3));
+        __m512 m2 = _mm512_max_ps(_mm512_andnot_ps(sign_mask, v4), _mm512_andnot_ps(sign_mask, v5));
+        __m512 m3 = _mm512_max_ps(_mm512_andnot_ps(sign_mask, v6), _mm512_andnot_ps(sign_mask, v7));
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_max_ps(m0, m1), _mm512_max_ps(m2, m3)));
+
+        const float d  = amax / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const __m512 vid = _mm512_set1_ps(id);
+
+        __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(v0, vid));
+        __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(v1, vid));
+        __m512i q2 = _mm512_cvtps_epi32(_mm512_mul_ps(v2, vid));
+        __m512i q3 = _mm512_cvtps_epi32(_mm512_mul_ps(v3, vid));
+        __m512i q4 = _mm512_cvtps_epi32(_mm512_mul_ps(v4, vid));
+        __m512i q5 = _mm512_cvtps_epi32(_mm512_mul_ps(v5, vid));
+        __m512i q6 = _mm512_cvtps_epi32(_mm512_mul_ps(v6, vid));
+        __m512i q7 = _mm512_cvtps_epi32(_mm512_mul_ps(v7, vid));
+
+        _mm_storeu_si128((__m128i *) (y[i].qs +   0), _mm512_cvtepi32_epi8(q0));
+        _mm_storeu_si128((__m128i *) (y[i].qs +  16), _mm512_cvtepi32_epi8(q1));
+        _mm_storeu_si128((__m128i *) (y[i].qs +  32), _mm512_cvtepi32_epi8(q2));
+        _mm_storeu_si128((__m128i *) (y[i].qs +  48), _mm512_cvtepi32_epi8(q3));
+        _mm_storeu_si128((__m128i *) (y[i].qs +  64), _mm512_cvtepi32_epi8(q4));
+        _mm_storeu_si128((__m128i *) (y[i].qs +  80), _mm512_cvtepi32_epi8(q5));
+        _mm_storeu_si128((__m128i *) (y[i].qs +  96), _mm512_cvtepi32_epi8(q6));
+        _mm_storeu_si128((__m128i *) (y[i].qs + 112), _mm512_cvtepi32_epi8(q7));
+
+        __m512i vsum = _mm512_add_epi32(
+            _mm512_add_epi32(_mm512_add_epi32(q0, q1), _mm512_add_epi32(q2, q3)),
+            _mm512_add_epi32(_mm512_add_epi32(q4, q5), _mm512_add_epi32(q6, q7)));
+        y[i].d = d;
+        y[i].s = _mm512_reduce_add_epi32(vsum);
+    }
+#elif defined(__AVX2__)
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    for (int64_t i = 0; i < nb; i++, x += QK_I2_G128) {
+        __m256 vmax0 = _mm256_setzero_ps();
+        __m256 vmax1 = _mm256_setzero_ps();
+        for (int j = 0; j < QK_I2_G128; j += 16) {
+            vmax0 = _mm256_max_ps(vmax0, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + j)));
+            vmax1 = _mm256_max_ps(vmax1, _mm256_andnot_ps(sign_mask, _mm256_loadu_ps(x + j + 8)));
+        }
+        __m256 vmax = _mm256_max_ps(vmax0, vmax1);
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        const float amax = _mm_cvtss_f32(_mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1)));
+
+        const float d  = amax / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const __m256 vid = _mm256_set1_ps(id);
+        __m256i vsum = _mm256_setzero_si256();
+        for (int j = 0; j < QK_I2_G128; j += 16) {
+            __m256i q0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j),     vid));
+            __m256i q1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(x + j + 8), vid));
+            vsum = _mm256_add_epi32(vsum, _mm256_add_epi32(q0, q1));
+            __m128i p0 = _mm_packs_epi32(_mm256_castsi256_si128(q0), _mm256_extracti128_si256(q0, 1));
+            __m128i p1 = _mm_packs_epi32(_mm256_castsi256_si128(q1), _mm256_extracti128_si256(q1, 1));
+            _mm_storeu_si128((__m128i *) (y[i].qs + j), _mm_packs_epi16(p0, p1));
+        }
+        __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(vsum), _mm256_extracti128_si256(vsum, 1));
+        __m128i s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
+        y[i].d = d;
+        y[i].s = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32(s2, 1)));
+    }
+#elif defined(__ARM_NEON) && defined(__aarch64__)
+    for (int64_t i = 0; i < nb; i++, x += QK_I2_G128) {
+        float32x4_t vmax0 = vdupq_n_f32(0.0f);
+        float32x4_t vmax1 = vdupq_n_f32(0.0f);
+        for (int j = 0; j < QK_I2_G128; j += 8) {
+            vmax0 = vmaxq_f32(vmax0, vabsq_f32(vld1q_f32(x + j)));
+            vmax1 = vmaxq_f32(vmax1, vabsq_f32(vld1q_f32(x + j + 4)));
+        }
+        const float amax = vmaxvq_f32(vmaxq_f32(vmax0, vmax1));
+        const float d  = amax / 127.0f;
+        const float id = d > 0.0f ? 1.0f / d : 0.0f;
+        const float32x4_t vid = vdupq_n_f32(id);
+        int32x4_t vsum = vdupq_n_s32(0);
+        for (int j = 0; j < QK_I2_G128; j += 16) {
+            int32x4_t q0 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + j +  0), vid));
+            int32x4_t q1 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + j +  4), vid));
+            int32x4_t q2 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + j +  8), vid));
+            int32x4_t q3 = vcvtnq_s32_f32(vmulq_f32(vld1q_f32(x + j + 12), vid));
+            vsum = vaddq_s32(vsum, vaddq_s32(vaddq_s32(q0, q1), vaddq_s32(q2, q3)));
+            int16x8_t p0 = vcombine_s16(vqmovn_s32(q0), vqmovn_s32(q1));
+            int16x8_t p1 = vcombine_s16(vqmovn_s32(q2), vqmovn_s32(q3));
+            vst1q_s8(y[i].qs + j, vcombine_s8(vqmovn_s16(p0), vqmovn_s16(p1)));
+        }
+        y[i].d = d;
+        y[i].s = vaddvq_s32(vsum);
+    }
+#else
+    for (int64_t i = 0; i < nb; i++, x += QK_I2_G128) {
         float amax = 0.0f;
         for (int j = 0; j < QK_I2_G128; j++) {
             amax = fmaxf(amax, fabsf(x[j]));
@@ -5023,6 +5128,7 @@ static void quantize_row_q8_g128(const float * GGML_RESTRICT x, block_q8_g128 * 
         y[i].d = d;
         y[i].s = s;
     }
+#endif
 }
 
 // out[a][0 .. 8*ng) = W[8*ng rows] . y[a], a < NA <= 4; w holds ng row groups of n / 128 blocks
@@ -5380,13 +5486,31 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
         GGML_ASSERT(src1->type == GGML_TYPE_F32 && nb0 == sizeof(float));
         GGML_ASSERT(ne02 == 1 && ne03 == 1 && ne13 == 1);
 
+        const int64_t nr1  = ne11 * ne12;
+        const int64_t nbk  = ne00 / QK_I2_G128;
+
+        // Single-token decode fast path: each thread quantizes the tiny 1-row activation into L1 stack, avoiding a barrier
+        if (nr1 == 1 && nbk <= 32) {
+            const int64_t ng = ne01 / 8;
+            const int64_t g0 = params->ith * ng / params->nth;
+            const int64_t g1 = (params->ith + 1) * ng / params->nth;
+            if (g0 >= g1) {
+                return;
+            }
+            block_q8_g128 y_local[32];
+            quantize_row_q8_g128((const float *) src1->data, y_local, ne10);
+            const block_q8_g128 * y[1]   = { y_local };
+            float               * out[1] = { (float *) dst->data + g0 * 8 };
+            const block_i2_g128x8 * w    = (const block_i2_g128x8 *) src0->data + g0 * nbk;
+            ggml_gemm_i2_g128_8x4((int) ne00, w, (int) (g1 - g0), y, 1, out);
+            return;
+        }
+
         char * wdata = (char *) params->wdata;
         quantize_src1(params, src1, wdata);
         ggml_barrier(params->threadpool);
 
         const size_t  nbw1 = act_row_size(ne10);
-        const int64_t nr1  = ne11 * ne12;
-        const int64_t nbk  = ne00 / QK_I2_G128;
 
 #if defined(GGML_I2_G128_AMX)
         const int amx_min = i2_g128_amx_min_rows();
@@ -5460,6 +5584,39 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
 
         const int n_ids = ids->ne[0];
         const int n_as  = ne02;
+        const int64_t nbk = ne00 / QK_I2_G128;
+
+        // Single-token decode fast path: skip matrix_row_counts[n_as] scatter, 128-expert scan, and internal barrier
+        if (ids->ne[1] == 1 && ne12 == 1 && nbk <= 32) {
+            const int64_t ng = ne01 / 8;
+            const int64_t g0 = params->ith * ng / params->nth;
+            const int64_t g1 = (params->ith + 1) * ng / params->nth;
+            if (g0 >= g1) {
+                return;
+            }
+            block_q8_g128 y_local[32];
+            const bool shared_src1 = (ne11 == 1);
+            if (shared_src1) {
+                quantize_row_q8_g128((const float *) src1->data, y_local, ne10);
+            }
+            const block_q8_g128 * y[1] = { y_local };
+            for (int32_t id = 0; id < n_ids; ++id) {
+                const int32_t i02 = *(const int32_t *) ((const char *) ids->data + id * ids->nb[0]);
+                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                float * out_ptr = (float *) ((char *) dst->data + id * nb1) + g0 * 8;
+                if (i02 == -1) {
+                    memset(out_ptr, 0, (size_t) (g1 - g0) * 8 * sizeof(float));
+                    continue;
+                }
+                if (!shared_src1) {
+                    quantize_row_q8_g128((const float *) ((const char *) src1->data + (id % ne11) * src1->nb[1]), y_local, ne10);
+                }
+                float * out[1] = { out_ptr };
+                const block_i2_g128x8 * w = (const block_i2_g128x8 *) ((const char *) src0->data + i02 * nb02) + g0 * nbk;
+                ggml_gemm_i2_g128_8x4((int) ne00, w, (int) (g1 - g0), y, 1, out);
+            }
+            return;
+        }
 
         struct mmid_row_mapping {
             int32_t i1;
@@ -5555,6 +5712,334 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
     int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
         GGML_LOG_DEBUG("%s: repack tensor %s with i2_g128_8\n", __func__, t->name);
         return repack_i2_g128_to_i2_g128_8(t, data, data_size);
+    }
+};
+
+// ===================== I8_G128: symmetric int8, group 128, bf16 scale =====================
+
+// 8 rows interleaved for 128-element blocks (same size as 8 block_i8_g128 = 1040 bytes).
+// qs layout: [k4 = 0..31][r = 0..7][i = 0..3], holding 4 consecutive K weights per row.
+// On x86 AVX2/AVX-512, weights are stored shifted by +128 (q ^ 0x80) as unsigned uint8 for
+// vpdpbusd (u8 * s8 -> s32); on ARM/scalar, raw signed int8 is stored directly.
+struct block_i8_g128x8 {
+    uint16_t d[8];
+    uint8_t  qs[8 * QK_I8_G128];
+};
+static_assert(sizeof(block_i8_g128x8) == 8 * sizeof(block_i8_g128), "wrong block_i8_g128x8 size");
+
+static bool i8_g128_repack_enabled() {
+    static const bool enabled = []() {
+        const char * en = getenv("GGML_I8_G128_REPACK");
+        return !(en && atoi(en) == 0);
+    }();
+    return enabled;
+}
+
+static void repack_i8_g128_8_rows(block_i8_g128x8 * dst, const block_i8_g128 * src, int64_t ng, int64_t nblocks) {
+    for (int64_t g = 0; g < ng; g++) {
+        for (int64_t kb = 0; kb < nblocks; kb++, dst++) {
+            for (int r = 0; r < 8; r++) {
+                const block_i8_g128 & x = src[(g * 8 + r) * nblocks + kb];
+                dst->d[r] = x.d;
+                for (int k4 = 0; k4 < QK_I8_G128 / 4; k4++) {
+                    uint8_t * qdst = dst->qs + k4 * 32 + r * 4;
+                    const int8_t * qsrc = x.qs + k4 * 4;
+#if defined(__AVX2__) || defined(__AVX512F__)
+                    qdst[0] = (uint8_t) ((uint8_t) qsrc[0] ^ 0x80u);
+                    qdst[1] = (uint8_t) ((uint8_t) qsrc[1] ^ 0x80u);
+                    qdst[2] = (uint8_t) ((uint8_t) qsrc[2] ^ 0x80u);
+                    qdst[3] = (uint8_t) ((uint8_t) qsrc[3] ^ 0x80u);
+#else
+                    memcpy(qdst, qsrc, 4);
+#endif
+                }
+            }
+        }
+    }
+}
+
+static int repack_i8_g128_to_i8_g128_8(struct ggml_tensor * t, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_I8_G128);
+    const int64_t nrow    = ggml_nrows(t);
+    const int64_t nblocks = t->ne[0] / QK_I8_G128;
+    GGML_ASSERT(data_size == (size_t) nrow * nblocks * sizeof(block_i8_g128));
+    if (t->ne[1] % 8 != 0 || t->ne[0] % QK_I8_G128 != 0) {
+        return -1;
+    }
+
+    block_i8_g128x8 *     dst = (block_i8_g128x8 *) t->data;
+    const block_i8_g128 * src = (const block_i8_g128 *) data;
+    const int64_t ng = nrow / 8;
+
+    const int nth = (int) std::min<int64_t>(std::max(1u, std::thread::hardware_concurrency()), std::max<int64_t>(1, ng * nblocks / 2048));
+    if (nth <= 1) {
+        repack_i8_g128_8_rows(dst, src, ng, nblocks);
+        return 0;
+    }
+    std::vector<std::thread> workers;
+    for (int ith = 0; ith < nth; ith++) {
+        const int64_t g0 = ith * ng / nth, g1 = (ith + 1) * ng / nth;
+        workers.emplace_back(repack_i8_g128_8_rows, dst + g0 * nblocks, src + g0 * 8 * nblocks, g1 - g0, nblocks);
+    }
+    for (auto & w : workers) {
+        w.join();
+    }
+    return 0;
+}
+
+template <int NA>
+static void ggml_gemm_i8_g128_8xN(int n, const block_i8_g128x8 * GGML_RESTRICT w, int ng,
+                                  const block_q8_g128 * const * y, float * const * out) {
+    constexpr int na = NA;
+    const int nbk = n / QK_I8_G128;
+
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    // each ZMM weight load holds 2 consecutive k4 steps: low 8 lanes = k4=2p, high 8 lanes = k4=2p+1
+    const __m512i idx[4] = {
+        _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
+        _mm512_setr_epi32(2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3),
+        _mm512_setr_epi32(4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5),
+        _mm512_setr_epi32(6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7),
+    };
+    for (int g = 0; g < ng; g++) {
+        const block_i8_g128x8 * wg = w + (int64_t) g * nbk;
+        __m256 acc[NA];
+        for (int a = 0; a < na; a++) {
+            acc[a] = _mm256_setzero_ps();
+        }
+        for (int kb = 0; kb < nbk; kb++) {
+            const block_i8_g128x8 & x = wg[kb];
+            constexpr int NC = 4 / NA;
+            __m512i izc[NA][NC];
+            for (int a = 0; a < na; a++) {
+                for (int c = 0; c < NC; c++) {
+                    izc[a][c] = _mm512_setzero_si512();
+                }
+            }
+            for (int b = 0; b < 4; b++) {
+                __m512i yz[NA];
+                for (int a = 0; a < na; a++) {
+                    yz[a] = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (y[a][kb].qs + 32 * b)));
+                }
+                for (int s = 0; s < 4; s++) {
+                    const int p = 4 * b + s;
+                    _mm_prefetch((const char *) &x + 2048 + 64 * p, _MM_HINT_T0);
+                    const __m512i W = _mm512_loadu_si512((const void *) (x.qs + 64 * p));
+                    for (int a = 0; a < na; a++) {
+                        izc[a][s % NC] = _mm512_dpbusd_epi32(izc[a][s % NC], W, _mm512_permutexvar_epi32(idx[s], yz[a]));
+                    }
+                }
+            }
+            const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) x.d)), 16));
+            for (int a = 0; a < na; a++) {
+                __m512i iz = izc[a][0];
+                for (int c = 1; c < NC; c++) {
+                    iz = _mm512_add_epi32(iz, izc[a][c]);
+                }
+                // weights were shifted by +128, so subtract 128 * sum(y) once per group
+                __m256i isum = _mm256_add_epi32(_mm512_castsi512_si256(iz), _mm512_extracti64x4_epi64(iz, 1));
+                isum = _mm256_sub_epi32(isum, _mm256_set1_epi32(y[a][kb].s << 7));
+                acc[a] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_set1_ps(y[a][kb].d)), _mm256_cvtepi32_ps(isum), acc[a]);
+            }
+        }
+        for (int a = 0; a < na; a++) {
+            _mm256_storeu_ps(out[a] + 8 * g, acc[a]);
+        }
+    }
+#elif defined(__AVX2__)
+#if !defined(__AVXVNNI__)
+    const __m256i ones16 = _mm256_set1_epi16(1);
+#endif
+    for (int g = 0; g < ng; g++) {
+        const block_i8_g128x8 * wg = w + (int64_t) g * nbk;
+        __m256 acc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
+        for (int kb = 0; kb < nbk; kb++) {
+            const block_i8_g128x8 & x = wg[kb];
+            __m256i isum[4] = { _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256() };
+            for (int k4 = 0; k4 < QK_I8_G128 / 4; k4++) {
+                if ((k4 & 1) == 0) {
+                    _mm_prefetch((const char *) &x + 2048 + 32 * k4, _MM_HINT_T0);
+                }
+                const __m256i W = _mm256_loadu_si256((const __m256i *) (x.qs + 32 * k4));
+                for (int a = 0; a < na; a++) {
+                    int32_t y4;
+                    memcpy(&y4, y[a][kb].qs + 4 * k4, sizeof(y4));
+#if defined(__AVXVNNI__)
+                    isum[a] = _mm256_dpbusd_avx_epi32(isum[a], W, _mm256_set1_epi32(y4));
+#else
+                    isum[a] = _mm256_add_epi32(isum[a], _mm256_madd_epi16(_mm256_maddubs_epi16(W, _mm256_set1_epi32(y4)), ones16));
+#endif
+                }
+            }
+            const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) x.d)), 16));
+            for (int a = 0; a < na; a++) {
+                const __m256i is = _mm256_sub_epi32(isum[a], _mm256_set1_epi32(y[a][kb].s << 7));
+                acc[a] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_set1_ps(y[a][kb].d)), _mm256_cvtepi32_ps(is), acc[a]);
+            }
+        }
+        for (int a = 0; a < na; a++) {
+            _mm256_storeu_ps(out[a] + 8 * g, acc[a]);
+        }
+    }
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    for (int g = 0; g < ng; g++) {
+        const block_i8_g128x8 * wg = w + (int64_t) g * nbk;
+        float32x4_t acc_lo[4], acc_hi[4];
+        for (int a = 0; a < na; a++) {
+            acc_lo[a] = vdupq_n_f32(0.0f);
+            acc_hi[a] = vdupq_n_f32(0.0f);
+        }
+        for (int kb = 0; kb < nbk; kb++) {
+            const block_i8_g128x8 & x = wg[kb];
+            int32x4_t is_lo[4], is_hi[4];
+            for (int a = 0; a < na; a++) {
+                is_lo[a] = vdupq_n_s32(0);
+                is_hi[a] = vdupq_n_s32(0);
+            }
+            for (int k4 = 0; k4 < QK_I8_G128 / 4; k4++) {
+                const int8x16_t w_lo = vld1q_s8((const int8_t *) (x.qs + 32 * k4));
+                const int8x16_t w_hi = vld1q_s8((const int8_t *) (x.qs + 32 * k4 + 16));
+                for (int a = 0; a < na; a++) {
+                    int32_t y4;
+                    memcpy(&y4, y[a][kb].qs + 4 * k4, sizeof(y4));
+                    const int8x16_t yv = vreinterpretq_s8_s32(vdupq_n_s32(y4));
+                    is_lo[a] = vdotq_s32(is_lo[a], w_lo, yv);
+                    is_hi[a] = vdotq_s32(is_hi[a], w_hi, yv);
+                }
+            }
+            const uint16x8_t d16 = vld1q_u16(x.d);
+            const float32x4_t dw_lo = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_low_u16(d16)),  16));
+            const float32x4_t dw_hi = vreinterpretq_f32_u32(vshlq_n_u32(vmovl_u16(vget_high_u16(d16)), 16));
+            for (int a = 0; a < na; a++) {
+                const float32x4_t dy = vdupq_n_f32(y[a][kb].d);
+                acc_lo[a] = vfmaq_f32(acc_lo[a], vmulq_f32(dw_lo, dy), vcvtq_f32_s32(is_lo[a]));
+                acc_hi[a] = vfmaq_f32(acc_hi[a], vmulq_f32(dw_hi, dy), vcvtq_f32_s32(is_hi[a]));
+            }
+        }
+        for (int a = 0; a < na; a++) {
+            vst1q_f32(out[a] + 8 * g,     acc_lo[a]);
+            vst1q_f32(out[a] + 8 * g + 4, acc_hi[a]);
+        }
+    }
+#else
+    for (int g = 0; g < ng; g++) {
+        const block_i8_g128x8 * wg = w + (int64_t) g * nbk;
+        float acc[4][8] = {};
+        for (int kb = 0; kb < nbk; kb++) {
+            const block_i8_g128x8 & x = wg[kb];
+            for (int a = 0; a < na; a++) {
+                for (int r = 0; r < 8; r++) {
+                    int32_t isum = 0;
+                    for (int k4 = 0; k4 < QK_I8_G128 / 4; k4++) {
+                        const int8_t * qw = (const int8_t *) (x.qs + k4 * 32 + r * 4);
+                        const int8_t * qy = y[a][kb].qs + k4 * 4;
+                        isum += qw[0] * qy[0] + qw[1] * qy[1] + qw[2] * qy[2] + qw[3] * qy[3];
+                    }
+                    acc[a][r] += GGML_BF16_TO_FP32(ggml_bf16_t{ x.d[r] }) * y[a][kb].d * (float) isum;
+                }
+            }
+        }
+        for (int a = 0; a < na; a++) {
+            memcpy(out[a] + 8 * g, acc[a], sizeof(acc[a]));
+        }
+    }
+#endif
+}
+
+static void ggml_gemm_i8_g128_8x4(int n, const block_i8_g128x8 * GGML_RESTRICT w, int ng,
+                                  const block_q8_g128 * const * y, int na, float * const * out) {
+    GGML_ASSERT(n % QK_I8_G128 == 0 && na >= 1 && na <= 4);
+    switch (na) {
+        case 1:  ggml_gemm_i8_g128_8xN<1>(n, w, ng, y, out); break;
+        case 2:  ggml_gemm_i8_g128_8xN<2>(n, w, ng, y, out); break;
+        case 3:  ggml_gemm_i8_g128_8xN<3>(n, w, ng, y, out); break;
+        default: ggml_gemm_i8_g128_8xN<4>(n, w, ng, y, out); break;
+    }
+}
+
+class tensor_traits_i8_g128 : public tensor_traits_base {
+    bool work_size(int /* n_threads */, const struct ggml_tensor * op, size_t & size) override {
+        if (op->op == GGML_OP_MUL_MAT) {
+            size = ggml_nelements(op->src[1]) / QK_I8_G128 * sizeof(block_q8_g128);
+            return true;
+        }
+        return false;
+    }
+
+    bool compute_forward(struct ggml_compute_params * params, struct ggml_tensor * op) override {
+        if (op->op == GGML_OP_MUL_MAT) {
+            forward_mul_mat(params, op);
+            return true;
+        }
+        return false;
+    }
+
+    static size_t act_row_size(int64_t ne10) {
+        return ne10 / QK_I8_G128 * sizeof(block_q8_g128);
+    }
+
+    void forward_mul_mat(ggml_compute_params * params, ggml_tensor * op) {
+        const ggml_tensor * src0 = op->src[0];
+        const ggml_tensor * src1 = op->src[1];
+        ggml_tensor *       dst  = op;
+        GGML_TENSOR_BINARY_OP_LOCALS
+
+        GGML_ASSERT(src1->type == GGML_TYPE_F32 && nb0 == sizeof(float));
+        GGML_ASSERT(ne02 == 1 && ne03 == 1 && ne13 == 1);
+
+        const int64_t nr1 = ne11 * ne12;
+        const int64_t nbk = ne00 / QK_I8_G128;
+
+        // Single-token decode fast path: thread-local stack quantization avoids internal barrier
+        if (nr1 == 1 && nbk <= 32) {
+            const int64_t ng = ne01 / 8;
+            const int64_t g0 = params->ith * ng / params->nth;
+            const int64_t g1 = (params->ith + 1) * ng / params->nth;
+            if (g0 >= g1) {
+                return;
+            }
+            block_q8_g128 y_local[32];
+            quantize_row_q8_g128((const float *) src1->data, y_local, ne10);
+            const block_q8_g128 * y[1]   = { y_local };
+            float               * out[1] = { (float *) dst->data + g0 * 8 };
+            const block_i8_g128x8 * w    = (const block_i8_g128x8 *) src0->data + g0 * nbk;
+            ggml_gemm_i8_g128_8x4((int) ne00, w, (int) (g1 - g0), y, 1, out);
+            return;
+        }
+
+        char * wdata = (char *) params->wdata;
+        const size_t  nbw1  = act_row_size(ne10);
+        for (int64_t r = params->ith; r < nr1; r += params->nth) {
+            const int64_t i11 = r % ne11;
+            const int64_t i12 = r / ne11;
+            quantize_row_q8_g128((const float *) ((const char *) src1->data + i11 * src1->nb[1] + i12 * src1->nb[2]),
+                                 (block_q8_g128 *) (wdata + r * nbw1), ne10);
+        }
+        ggml_barrier(params->threadpool);
+        const int64_t ng  = ne01 / 8;
+        const int64_t g0  = params->ith * ng / params->nth;
+        const int64_t g1  = (params->ith + 1) * ng / params->nth;
+        if (g0 >= g1) {
+            return;
+        }
+        const block_i8_g128x8 * w = (const block_i8_g128x8 *) src0->data + g0 * nbk;
+        for (int64_t r = 0; r < nr1; r += 4) {
+            const int na = (int) MIN(4, nr1 - r);
+            const block_q8_g128 * y[4];
+            float *            out[4];
+            for (int a = 0; a < na; a++) {
+                const int64_t i11 = (r + a) % ne11;
+                const int64_t i12 = (r + a) / ne11;
+                y[a]   = (const block_q8_g128 *) (wdata + (r + a) * nbw1);
+                out[a] = (float *) ((char *) dst->data + i11 * nb1 + i12 * nb2) + g0 * 8;
+            }
+            ggml_gemm_i8_g128_8x4((int) ne00, w, (int) (g1 - g0), y, na, out);
+        }
+    }
+
+    int repack(struct ggml_tensor * t, const void * data, size_t data_size) override {
+        GGML_LOG_DEBUG("%s: repack tensor %s with i8_g128_8\n", __func__, t->name);
+        return repack_i8_g128_to_i8_g128_8(t, data, data_size);
     }
 };
 
@@ -5801,6 +6286,11 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
         static const ggml::cpu::repack::tensor_traits_i2_g128 i2_g128_8;
         if (cur->ne[1] % 8 == 0 && cur->ne[0] % QK_I2_G128 == 0) {
             return &i2_g128_8;
+        }
+    } else if (cur->type == GGML_TYPE_I8_G128) {
+        static const ggml::cpu::repack::tensor_traits_i8_g128 i8_g128_8;
+        if (ggml::cpu::repack::i8_g128_repack_enabled() && cur->ne[1] % 8 == 0 && cur->ne[0] % QK_I8_G128 == 0) {
+            return &i8_g128_8;
         }
     }
 

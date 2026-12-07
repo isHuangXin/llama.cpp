@@ -45,6 +45,7 @@ void ggml_compute_forward_sigmoid_back(const struct ggml_compute_params * params
 void ggml_compute_forward_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);
+void ggml_compute_forward_sigmoid_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_sigmoid, struct ggml_tensor * dst_mul);
 void ggml_compute_forward_rms_norm_back(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_group_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_l2_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
@@ -109,6 +110,16 @@ void ggml_compute_forward_dsv4_hc_comb(const struct ggml_compute_params * params
 void ggml_compute_forward_dsv4_hc_pre(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_dsv4_hc_post(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_top_k_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_situ(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_loop_ctrl_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_loop_ctrl_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_l2_clip(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_attn_res_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_short_conv_res(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_moe_weighted_sum(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_moe_topk_ids(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_moe_topk_weights(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_moe_topk_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_ids, struct ggml_tensor * dst_weights);
 void ggml_compute_forward_map_custom1(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom2(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_map_custom3(const struct ggml_compute_params * params, struct ggml_tensor * dst);

@@ -192,6 +192,15 @@ ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tens
 // the result does not depend on the order of the states, so the stack of earlier blocks and cur are
 // scored and summed separately instead of being concatenated (which copies the whole stack every mix)
 ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query) {
+    const bool use_fused_cpu =
+        query->buffer && ggml_backend_buffer_is_host(query->buffer) && query->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(cur);
+
+    if (use_fused_cpu) {
+        ggml_tensor * stack = blocks.empty() ? nullptr : mix_stack(blocks);
+        return ggml_attn_res_mix(ctx0, cur, query, stack, 1e-6f); // [n_embd, n_tokens, n_q]
+    }
+
     ggml_tensor * cur_n = mix_stack({cur});                               // [n_embd, 1, n_tokens]
     ggml_tensor * stack = blocks.empty() ? nullptr : mix_stack(blocks);   // [n_embd, n_blocks, n_tokens]
     const int64_t n_q   = query->ne[1];
@@ -217,7 +226,7 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     if (stack) {
         out = ggml_add(ctx0, wsum(stack, 0), out);
     }
-    return out; // [n_embd, n_q, n_tokens]
+    return ggml_permute(ctx0, out, 0, 2, 1, 3); // [n_embd, n_tokens, n_q]
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -242,10 +251,53 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
+    const float inv_scale = 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1);
+    const bool use_fused_cpu =
+        weight->buffer && ggml_backend_buffer_is_host(weight->buffer) && weight->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(cur) && (!dynamic || ggml_is_contiguous(dynamic));
+
+    if (use_fused_cpu && cparams.n_rs_seq == 0 && n_seq_tokens == 1 &&
+        state->buffer && ggml_backend_buffer_is_host(state->buffer) && state->type == GGML_TYPE_F32 && n_conv <= 16) {
+        // Zero-concat, zero-cpy decode path: update recurrent conv state in-kernel alongside short_conv_res
+        ggml_tensor * cell = ggml_view_2d(ctx0, state,
+                (n_conv - 1) * n_channels, n_seqs,
+                state->nb[1],
+                inp->mctx->get_head() * state->nb[1] + offset * (n_conv - 1) * ggml_element_size(state));
+        ggml_tensor * out = ggml_short_conv_res(ctx0, past, weight, cur, dynamic, inv_scale);
+        out->src[4] = cell;
+        ggml_build_forward_expand(gf, out);
+        return out;
+    }
+
+    if (use_fused_cpu && cparams.n_rs_seq == 0 && n_seq_tokens >= n_conv - 1) {
+        // Zero-concat prefill path: compute short_conv_res directly from (past, cur), then store only the last (n_conv - 1) tokens of cur.
+        ggml_tensor * out = ggml_short_conv_res(ctx0, past, weight, cur, dynamic, inv_scale);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_tensor * cur_3d = ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs);
+        ggml_tensor * tail = ggml_view_3d(ctx0, cur_3d,
+                n_channels, n_conv - 1, n_seqs,
+                cur_3d->nb[1], cur_3d->nb[2],
+                (n_seq_tokens - (n_conv - 1)) * cur_3d->nb[1]);
+        ggml_tensor * last = ggml_transpose(ctx0, tail);
+        ggml_tensor * cell = ggml_view_2d(ctx0, state,
+                (n_conv - 1) * n_channels, n_seqs,
+                state->nb[1],
+                inp->mctx->get_head() * state->nb[1] + offset * (n_conv - 1) * ggml_element_size(state));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, last, cell));
+        return out;
+    }
+
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
 
     build_conv_state_store(inp, state, x, n_conv - 1, offset*(n_conv - 1)*ggml_element_size(state));
+
+    if (use_fused_cpu) {
+        ggml_tensor * out = ggml_short_conv_res(ctx0, x, weight, cur, dynamic, inv_scale);
+        ggml_build_forward_expand(gf, out);
+        return out;
+    }
 
     ggml_tensor * out = ggml_ssm_conv(ctx0, x, weight);
     out = ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
@@ -268,7 +320,7 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
         }
     }
 
-    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), 1.0f/sqrtf((dynamic ? 2 : 1)*n_conv + 1));
+    out = ggml_scale(ctx0, ggml_add(ctx0, cur, out), inv_scale);
     ggml_build_forward_expand(gf, out);
 
     return out;
@@ -276,6 +328,18 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
 // mix a cross-pass message into a looped layer input: (1 - forget)*cur + gain*message, both gated on cur and message
 ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tensor * message, const loop_layer & loop, int ctrl) {
+    const bool use_fused_cpu =
+        loras->empty() &&
+        loop.ctrl_gain[ctrl]->buffer && ggml_backend_buffer_is_host(loop.ctrl_gain[ctrl]->buffer) &&
+        loop.ctrl_gain[ctrl]->type == GGML_TYPE_BF16 &&
+        loop.ctrl_forget[ctrl]->type == GGML_TYPE_BF16;
+
+    if (use_fused_cpu) {
+        ggml_tensor * gate = ggml_loop_ctrl_norm(ctx0, cur, message, 1e-6f);
+        gate = build_lora_mm(loop.ctrl_down[ctrl], gate);
+        return ggml_loop_ctrl_mix(ctx0, cur, message, gate, loop.ctrl_gain[ctrl], loop.ctrl_forget[ctrl]);
+    }
+
     // cur and message as two rows of one rms_norm, then side by side: [norm(cur); norm(message)]
     ggml_tensor * gate = ggml_concat(ctx0, ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens), ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1);
     gate = ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, gate, 1e-6f), 2*n_embd, n_tokens);
@@ -324,7 +388,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the message of controller ctrl, [n_embd, n_tokens]
     auto message = [&](int ctrl) {
-        return ggml_cont(ctx0, ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[2], ctrl*messages->nb[1]));
+        ggml_tensor * slice = ggml_view_2d(ctx0, messages, n_embd, n_tokens, messages->nb[1], ctrl*messages->nb[2]);
+        return ggml_is_contiguous(slice) ? slice : ggml_cont(ctx0, slice);
     };
 
     ggml_tensor * state   = recr->mctx->get_r_l(il);
@@ -338,8 +403,12 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     if (layer.attn_res_query) {
         ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
-            inputs[j] = mixed->ne[1] == 1 ? ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens) :
-                ggml_cont(ctx0, ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[1]));
+            if (mixed->ne[2] == 1) {
+                inputs[j] = ggml_reshape_2d(ctx0, mixed, n_embd, n_tokens);
+            } else {
+                ggml_tensor * slice = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[1], (is_swa ? 0 : j)*mixed->nb[2]);
+                inputs[j] = ggml_is_contiguous(slice) ? slice : ggml_cont(ctx0, slice);
+            }
         }
     }
 
@@ -372,14 +441,25 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
                 is_swa ? nullptr : build_lora_mm(layer.attn_v_conv_proj, inputs[2]), state, history, recr, n_embd_k_gqa);
         ggml_tensor * Rcur = build_lora_mm(layer.attn_rel, inputs[0]);
 
-        Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
-        Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
-        Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
-        Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+        const bool use_cpu_f32 =
+            layer.attn_rel_bias->buffer && ggml_backend_buffer_is_host(layer.attn_rel_bias->buffer) &&
+            layer.attn_rel_bias->type == GGML_TYPE_F32;
 
-        if (!is_swa) {
-            Qcur = ggml_mul(ctx0, Qcur, tau);
-            Rcur = ggml_mul(ctx0, Rcur, tau);
+        if (use_cpu_f32) {
+            Qcur = ggml_l2_clip(ctx0, ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head, n_tokens), layer.attn_q_clip, is_swa ? nullptr : tau, hparams.f_qk_clip);
+            Kcur = ggml_l2_clip(ctx0, ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr, nullptr, hparams.f_qk_clip);
+            Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+            Rcur = ggml_l2_clip(ctx0, ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, is_swa ? nullptr : tau, hparams.f_relative_clip);
+        } else {
+            Qcur = clip(ggml_reshape_3d(ctx0, Qcur, n_embd_head, n_head,    n_tokens), layer.attn_q_clip, hparams.f_qk_clip);
+            Kcur = clip(ggml_reshape_3d(ctx0, Kcur, n_embd_head, n_head_kv, n_tokens), nullptr,           hparams.f_qk_clip);
+            Vcur = ggml_rms_norm(ctx0, ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens), hparams.f_norm_rms_eps);
+            Rcur = clip(ggml_reshape_3d(ctx0, Rcur, hparams.n_relative, n_head, n_tokens), layer.attn_rel_clip, hparams.f_relative_clip);
+
+            if (!is_swa) {
+                Qcur = ggml_mul(ctx0, Qcur, tau);
+                Rcur = ggml_mul(ctx0, Rcur, tau);
+            }
         }
 
         cb(Qcur, "Qcur", il);
@@ -389,26 +469,34 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
-        // one GEMM over all (head, token) rows; the rows of the bias table are padded to a multiple of 4
-        // (+1 zero row is part of the result) so the CPU sgemm path applies instead of 16-long dot products
-        const int64_t n_bias = layer.attn_rel_bias->ne[1] + 1;
-        ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, GGML_PAD(n_bias, 4) - n_bias + 1, 0, 0),
-                ggml_reshape_2d(ctx0, Rcur, Rcur->ne[0], n_head*n_tokens));
-        bias = ggml_view_3d(ctx0, bias, n_bias, n_head, n_tokens, bias->nb[1], bias->nb[1]*n_head, 0);
+        if (cparams.flash_attn && use_cpu_f32) {
+            // Compute factored relative-position bias on the fly inside FlashAttention and apply per-query sinks directly.
+            // Eliminates the [1028, n_head, n_tokens] GEMM and [1025, n_head, n_tokens] broadcast subtraction.
+            cur = build_attn(inp,
+                    nullptr, nullptr,
+                    Qcur, Kcur, Vcur, Rcur, sinks, 1.0f/sqrtf(n_embd_head), il, layer.attn_rel_bias);
+        } else {
+            // one GEMM over all (head, token) rows; the rows of the bias table are padded to a multiple of 4
+            // (+1 zero row is part of the result) so the CPU sgemm path applies instead of 16-long dot products
+            const int64_t n_bias = layer.attn_rel_bias->ne[1] + 1;
+            ggml_tensor * bias = ggml_mul_mat(ctx0, ggml_pad(ctx0, layer.attn_rel_bias, 0, GGML_PAD(n_bias, 4) - n_bias + 1, 0, 0),
+                    ggml_reshape_2d(ctx0, Rcur, Rcur->ne[0], n_head*n_tokens));
+            bias = ggml_view_3d(ctx0, bias, n_bias, n_head, n_tokens, bias->nb[1], bias->nb[1]*n_head, 0);
 
-        // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
-        bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
+            // the sink logit t is per query: exp(s - t)/(1 + sum(exp(s - t))) = exp(s)/(exp(t) + sum(exp(s))), with a zero sink
+            bias = ggml_sub(ctx0, bias, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
 
-        // one zero tensor per head count for the whole graph
-        ggml_tensor *& zero = zero_sinks[n_head];
-        if (!zero) {
-            zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            // one zero tensor per head count for the whole graph
+            ggml_tensor *& zero = zero_sinks[n_head];
+            if (!zero) {
+                zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            }
+            sinks = zero;
+
+            cur = build_attn(inp,
+                    nullptr, nullptr,
+                    Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
         }
-        sinks = zero;
-
-        cur = build_attn(inp,
-                nullptr, nullptr,
-                Qcur, Kcur, Vcur, bias, sinks, 1.0f/sqrtf(n_embd_head), il);
 
         cur = ggml_mul(ctx0, cur, ggml_sigmoid(ctx0, build_lora_mm(layer.wqkv_gate, inputs[0])));
         cur = convolve(build_lora_mm(layer.wo, cur), layer.attn_post_conv, nullptr, state, history, recr, 2*n_embd_k_gqa);
