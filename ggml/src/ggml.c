@@ -5752,7 +5752,9 @@ static bool ggml_flash_attn_ext_set_bias_validate(const struct ggml_tensor * a) 
     if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs)) {
         return false;
     }
-    if (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2]) {
+    const bool is_compact_rel_pos = (a->src[8] != NULL && !rows && bias_idxs->ne[1] == 1 &&
+                                     bias_idxs->ne[0] == mask->ne[0]*q->ne[3] + bias->ne[2]);
+    if (!is_compact_rel_pos && (bias_idxs->ne[0] != mask->ne[0] || bias_idxs->ne[1] != bias->ne[2])) {
         return false;
     }
     if (a->src[8]) {

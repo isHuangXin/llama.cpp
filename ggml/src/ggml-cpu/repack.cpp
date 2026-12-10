@@ -5650,7 +5650,6 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
         const int64_t ng  = ne01 / 8;
         const int64_t g0  = params->ith * ng / params->nth;
         const int64_t g1  = (params->ith + 1) * ng / params->nth;
-        const int64_t nbk = ne00 / QK_I2_G128;
 #if defined(GGML_I2_G128_AMX)
         // experts with enough rows use AMX on 16-row blocks, gathering their rows per thread
         const int     amx_min = ne01 % 16 == 0 ? i2_g128_amx_min_rows() : 0;

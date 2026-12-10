@@ -2156,6 +2156,36 @@ void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatc
     ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
 }
 
+void llama_kv_cache::set_input_relative_pos_compact(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv) const {
+    GGML_ASSERT(dst->type == GGML_TYPE_I32 && dst->ne[1] == 1);
+    const uint32_t n_tokens = ubatch->n_tokens;
+    GGML_ASSERT(n_kv > 0 && dst->ne[0] >= (int64_t) n_tokens && (dst->ne[0] - n_tokens) % n_kv == 0);
+    const uint32_t n_stream = (uint32_t) ((dst->ne[0] - n_tokens) / n_kv);
+    const uint32_t n_tps    = n_tokens / n_stream;
+
+    auto fill = [&](int32_t * out) {
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[s * n_tps][0]));
+            int32_t * cpos = out + (size_t) s * n_kv;
+            for (uint32_t j = 0; j < n_kv; ++j) {
+                cpos[j] = cells.is_empty(j) ? INT32_MIN : (int32_t) cells.pos_get(j);
+            }
+        }
+        int32_t * qpos = out + (size_t) n_stream * n_kv;
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            qpos[i] = (int32_t) ubatch->pos[i];
+        }
+    };
+
+    if (ggml_backend_buffer_is_host(dst->buffer)) {
+        fill((int32_t *) dst->data);
+    } else {
+        std::vector<int32_t> data(dst->ne[0]);
+        fill(data.data());
+        ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+    }
+}
+
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
     const uint32_t n_tokens = ubatch.n_tokens;
 
@@ -3266,6 +3296,10 @@ void llama_kv_cache_context::set_input_kpool(ggml_tensor * pool_idxs, ggml_tenso
 
 void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     kv->set_input_relative_pos(dst, ubatch, extent);
+}
+
+void llama_kv_cache_context::set_input_relative_pos_compact(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t n_kv_in) const {
+    kv->set_input_relative_pos_compact(dst, ubatch, n_kv_in);
 }
 
 void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

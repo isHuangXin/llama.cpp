@@ -804,11 +804,13 @@ public:
             std::unique_ptr<llm_graph_input_rs>          inp_rs,
             const llama_memory_hybrid_iswa_context *     mctx,
             uint32_t extent,
-            uint32_t extent_swa) :
+            uint32_t extent_swa,
+            bool     compact_rel_pos = false) :
         inp_attn(std::move(inp_attn)),
         inp_rs(std::move(inp_rs)),
         extent(extent),
         extent_swa(extent_swa),
+        compact_rel_pos(compact_rel_pos),
         cparams(cparams),
         mctx(mctx) { }
     virtual ~llm_graph_input_mem_hybrid_iswa_rel() = default;
@@ -824,11 +826,13 @@ public:
     llm_graph_input_rs           * get_recr() const { return inp_rs.get(); }
 
     // distance from the token to the cell, extent for the empty, future and more distant cells
-    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch]
-    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch]
+    // when compact_rel_pos is true: 1D [n_kv*n_stream + n_batch] storing cell positions followed by query positions
+    ggml_tensor * self_rel_pos     = nullptr; // I32 [n_kv,     n_batch] or [n_kv*n_stream + n_batch]
+    ggml_tensor * self_rel_pos_swa = nullptr; // I32 [n_kv_swa, n_batch] or [n_kv_swa*n_stream + n_batch]
 
     const uint32_t extent;
     const uint32_t extent_swa;
+    const bool     compact_rel_pos;
 
     const llama_cparams cparams;
 
@@ -1557,7 +1561,8 @@ struct llm_graph_context {
     // extent, extent_swa: the distance that the bias tables of the full and the SWA layers stop at
     llm_graph_input_mem_hybrid_iswa_rel * build_inp_mem_hybrid_iswa_rel(
             uint32_t extent,
-            uint32_t extent_swa) const;
+            uint32_t extent_swa,
+            bool     compact_rel_pos = false) const;
 
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,

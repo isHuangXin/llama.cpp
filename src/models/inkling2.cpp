@@ -352,7 +352,21 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
 }
 
 ggml_tensor * llama_model_inkling2::graph::build_inputs() {
-    inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa);
+    bool compact_rel_pos = cparams.flash_attn;
+    if (compact_rel_pos) {
+        for (int il = 0; il < n_layer; ++il) {
+            auto * dev = model.dev_layer(il);
+            const auto & layer = model.layers[il];
+            if ((cparams.offload_kqv && (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU)) ||
+                !layer.attn_rel_bias || !layer.attn_rel_bias->buffer ||
+                !ggml_backend_buffer_is_host(layer.attn_rel_bias->buffer) ||
+                layer.attn_rel_bias->type != GGML_TYPE_F32) {
+                compact_rel_pos = false;
+                break;
+            }
+        }
+    }
+    inp  = build_inp_mem_hybrid_iswa_rel(hparams.n_relative_extent, hparams.n_swa, compact_rel_pos);
     recr = inp->get_recr();
 
     ggml_tensor * inp_pos = build_inp_pos();
