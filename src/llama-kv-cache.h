@@ -294,7 +294,8 @@ private:
         ggml_tensor * v_rot = nullptr;
     };
 
-    bool v_trans = true;  // the value tensor is transposed
+    bool v_trans      = true;  // the value tensor is transposed
+    bool k_head_major = false; // the key tensor is stored head-major [n_embd_head_k, kv_size, n_head_kv, n_stream]
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;

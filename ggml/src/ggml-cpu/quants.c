@@ -1572,7 +1572,87 @@ void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
 
 void quantize_row_iq4_nl(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
     assert(k % QK4_NL == 0);
+#if defined(__AVX512F__)
+    block_iq4_nl * GGML_RESTRICT dst = (block_iq4_nl *) y;
+    const int64_t nb = k / QK4_NL;
+    const __m512  sign_mask = _mm512_set1_ps(-0.0f);
+    const __m512  vmid  = _mm512_setr_ps(
+        -115.5f, -93.5f, -74.0f, -57.0f, -42.0f, -28.5f, -16.0f, -4.5f,
+           7.0f,  19.0f,  31.5f,  45.5f,  61.0f,  79.0f, 101.0f,  0.0f);
+    const __m512  vfval = _mm512_setr_ps(
+        -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+           1.0f,   13.0f,  25.0f,  38.0f,  53.0f,  69.0f,  89.0f, 113.0f);
+    const __m512  vmid7 = _mm512_set1_ps(-4.5f);
+    const __m512i v1_i  = _mm512_set1_epi32(1);
+    const __m512i v2_i  = _mm512_set1_epi32(2);
+    const __m512i v3_i  = _mm512_set1_epi32(3);
+    const __m512i v4_i  = _mm512_set1_epi32(4);
+
+    for (int64_t ib = 0; ib < nb; ++ib) {
+        const float * xb = x + ib * QK4_NL;
+        const __m512 x0   = _mm512_loadu_ps(xb +  0);
+        const __m512 x1   = _mm512_loadu_ps(xb + 16);
+        const __m512 abs0 = _mm512_andnot_ps(sign_mask, x0);
+        const __m512 abs1 = _mm512_andnot_ps(sign_mask, x1);
+        const float  amax = _mm512_reduce_max_ps(_mm512_max_ps(abs0, abs1));
+
+        if (!(amax >= GROUP_MAX_EPS)) {
+            dst[ib].d = GGML_CPU_FP32_TO_FP16(0.0f);
+            memset(dst[ib].qs, 0, QK4_NL / 2);
+            continue;
+        }
+
+        const __m512    vamax = _mm512_set1_ps(amax);
+        const __mmask16 m0    = _mm512_cmp_ps_mask(abs0, vamax, _CMP_EQ_OQ);
+        const float     maxv  = m0
+            ? xb[__builtin_ctz((unsigned) m0)]
+            : xb[16 + __builtin_ctz((unsigned) _mm512_cmp_ps_mask(abs1, vamax, _CMP_EQ_OQ))];
+
+        const float  d0  = maxv / (-127.0f);
+        const __m512 vid = _mm512_set1_ps(1.0f / d0);
+        const __m512 v0  = _mm512_mul_ps(x0, vid);
+        const __m512 v1  = _mm512_mul_ps(x1, vid);
+
+        __m512i idx0, idx1;
+        {
+            __m512i _i = _mm512_maskz_set1_epi32(_mm512_cmp_ps_mask(v0, vmid7, _CMP_NLT_UQ), 8);
+            __m512  _t = _mm512_permutexvar_ps(_mm512_add_epi32(_i, v3_i), vmid);
+            _i = _mm512_mask_add_epi32(_i, _mm512_cmp_ps_mask(v0, _t, _CMP_NLT_UQ), _i, v4_i);
+            _t = _mm512_permutexvar_ps(_mm512_add_epi32(_i, v1_i), vmid);
+            _i = _mm512_mask_add_epi32(_i, _mm512_cmp_ps_mask(v0, _t, _CMP_NLT_UQ), _i, v2_i);
+            _t = _mm512_permutexvar_ps(_i, vmid);
+            _i = _mm512_mask_add_epi32(_i, _mm512_cmp_ps_mask(v0, _t, _CMP_NLT_UQ), _i, v1_i);
+            idx0 = _i;
+        }
+        {
+            __m512i _i = _mm512_maskz_set1_epi32(_mm512_cmp_ps_mask(v1, vmid7, _CMP_NLT_UQ), 8);
+            __m512  _t = _mm512_permutexvar_ps(_mm512_add_epi32(_i, v3_i), vmid);
+            _i = _mm512_mask_add_epi32(_i, _mm512_cmp_ps_mask(v1, _t, _CMP_NLT_UQ), _i, v4_i);
+            _t = _mm512_permutexvar_ps(_mm512_add_epi32(_i, v1_i), vmid);
+            _i = _mm512_mask_add_epi32(_i, _mm512_cmp_ps_mask(v1, _t, _CMP_NLT_UQ), _i, v2_i);
+            _t = _mm512_permutexvar_ps(_i, vmid);
+            _i = _mm512_mask_add_epi32(_i, _mm512_cmp_ps_mask(v1, _t, _CMP_NLT_UQ), _i, v1_i);
+            idx1 = _i;
+        }
+
+        const __m512 q0  = _mm512_permutexvar_ps(idx0, vfval);
+        const __m512 q1  = _mm512_permutexvar_ps(idx1, vfval);
+        const __m512 w0  = _mm512_mul_ps(x0, x0);
+        const __m512 w1  = _mm512_mul_ps(x1, x1);
+        const __m512 wq0 = _mm512_mul_ps(w0, q0);
+        const __m512 wq1 = _mm512_mul_ps(w1, q1);
+        const float  sqx = _mm512_reduce_add_ps(_mm512_fmadd_ps(wq0, x0, _mm512_mul_ps(wq1, x1)));
+        const float  sq2 = _mm512_reduce_add_ps(_mm512_fmadd_ps(wq0, q0, _mm512_mul_ps(wq1, q1)));
+        const float  d   = sq2 > 0.0f ? sqx / sq2 : 0.0f;
+
+        dst[ib].d = GGML_CPU_FP32_TO_FP16(d);
+        const __m128i lo8 = _mm512_cvtepi32_epi8(idx0);
+        const __m128i hi8 = _mm512_cvtepi32_epi8(idx1);
+        _mm_storeu_si128((__m128i *) dst[ib].qs, _mm_or_si128(lo8, _mm_slli_epi16(hi8, 4)));
+    }
+#else
     quantize_row_iq4_nl_ref(x, y, k);
+#endif
 }
 
 void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k) {
