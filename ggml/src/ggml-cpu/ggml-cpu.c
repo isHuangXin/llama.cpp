@@ -628,9 +628,16 @@ void ggml_barrier(struct ggml_threadpool * tp) {
         return;
     }
 
-    // wait for other threads (acquire pairs with release above, avoids redundant mfence on x86)
+    // wait for other threads (acquire pairs with release above, avoids redundant mfence on x86).
+    // Spin briefly for uncontended barriers (zero syscall overhead), then yield periodically
+    // so an OS-preempted peer thread is scheduled back promptly instead of starving on HT cores.
+    uint32_t spins = 0;
     while (atomic_load_explicit(&tp->n_barrier_passed, memory_order_acquire) == n_passed) {
-        ggml_thread_cpu_relax();
+        if (++spins >= 4096u && (spins & 1023u) == 0u) {
+            sched_yield();
+        } else {
+            ggml_thread_cpu_relax();
+        }
     }
 #endif
 }

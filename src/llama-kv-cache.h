@@ -296,6 +296,8 @@ private:
 
     bool v_trans      = true;  // the value tensor is transposed
     bool k_head_major = false; // the key tensor is stored head-major [n_embd_head_k, kv_size, n_head_kv, n_stream]
+    bool v_head_major = false; // the value tensor is stored head-major [n_embd_head_v, kv_size, n_head_kv, n_stream]
+    bool k_q8_soa     = false; // CPU head-major DK=128 Q8_0 K rows packed as [4x fp16 d | 128x (qs^0x80)]
 
     const uint32_t n_seq_max = 1;
     const uint32_t n_stream  = 1;

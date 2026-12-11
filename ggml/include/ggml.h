@@ -508,11 +508,13 @@ extern "C" {
 
     // this tensor...
     enum ggml_tensor_flag {
-        GGML_TENSOR_FLAG_INPUT   =  1, // ...is an input for the GGML compute graph
-        GGML_TENSOR_FLAG_OUTPUT  =  2, // ...is an output for the GGML compute graph
-        GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
-        GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
-        GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_INPUT     =  1, // ...is an input for the GGML compute graph
+        GGML_TENSOR_FLAG_OUTPUT    =  2, // ...is an output for the GGML compute graph
+        GGML_TENSOR_FLAG_PARAM     =  4, // ...contains trainable parameters
+        GGML_TENSOR_FLAG_LOSS      =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+        GGML_TENSOR_FLAG_COMPUTE         = 16, // ...must be computed
+        GGML_TENSOR_FLAG_KV_Q8_SOA       = 32, // ...CPU head-major DK=128 Q8_0 K cache stored as [4x fp16 d | 128x (qs^0x80)]
+        GGML_TENSOR_FLAG_KV_V_HEAD_MAJOR = 64, // ...CPU head-major V cache [n_embd_head_v, kv_size, n_head_kv, n_stream] (not v_trans)
     };
 
     enum ggml_tri_type {

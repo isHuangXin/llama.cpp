@@ -3225,7 +3225,12 @@ ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * k_scale,
          ggml_tensor * v_scale,
          ggml_tensor * rel_bias) const {
-    const bool v_trans = v->nb[1] > v->nb[2];
+    const ggml_tensor * v_base = v;
+    while (v_base->view_src) {
+        v_base = v_base->view_src;
+    }
+    const bool v_is_head_major = (v_base->flags & GGML_TENSOR_FLAG_KV_V_HEAD_MAJOR) != 0;
+    const bool v_trans = (v->nb[1] > v->nb[2]) && !v_is_head_major;
 
     // split the batch into streams if needed
     const auto n_stream = kv_rows ? kv_rows->ne[1] : k->ne[3];
