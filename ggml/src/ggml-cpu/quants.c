@@ -1293,7 +1293,8 @@ void quantize_row_iq4_xs(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, 
 #if defined(__AVX2__) || defined(__AVX512F__)
 #define QK_I2_S 128
 #elif defined(__ARM_NEON)
-#define QK_I2_S 64
+#include <arm_neon.h>
+#define QK_I2_S 128
 #else
 #define QK_I2_S 128
 #endif
@@ -1486,18 +1487,99 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
         int sumi = hsum_i32_8(accu);
         s[row] = (float)sumi;
     }
-#else
-    // Scalar fallback
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
     const uint8_t * x = (const uint8_t *)vx;
-    const int8_t * y  = (const int8_t *)vy;
-    static const int map2bit[4] = { -1, 0, 1, 0 };
+    const int8_t  * y = (const int8_t *)vy;
+    const int nb128 = n / 128;
+    const size_t row_bytes = (size_t)bx / 4;
+    const uint8x16_t mask = vdupq_n_u8(0x03);
+
+    int row = 0;
+    for (; row + 4 <= nrc; row += 4) {
+        const uint8_t * xr0 = x + (size_t)(row + 0) * row_bytes;
+        const uint8_t * xr1 = x + (size_t)(row + 1) * row_bytes;
+        const uint8_t * xr2 = x + (size_t)(row + 2) * row_bytes;
+        const uint8_t * xr3 = x + (size_t)(row + 3) * row_bytes;
+        int32x4_t acc0 = vdupq_n_s32(0);
+        int32x4_t acc1 = vdupq_n_s32(0);
+        int32x4_t acc2 = vdupq_n_s32(0);
+        int32x4_t acc3 = vdupq_n_s32(0);
+
+        for (int b = 0; b < nb128; b++) {
+            const int8_t * py = y + b * 128;
+            const int8x16_t y0 = vld1q_s8(py +   0);
+            const int8x16_t y1 = vld1q_s8(py +  16);
+            const int8x16_t y2 = vld1q_s8(py +  32);
+            const int8x16_t y3 = vld1q_s8(py +  48);
+            const int8x16_t y4 = vld1q_s8(py +  64);
+            const int8x16_t y5 = vld1q_s8(py +  80);
+            const int8x16_t y6 = vld1q_s8(py +  96);
+            const int8x16_t y7 = vld1q_s8(py + 112);
+
+            const int off = b * 32;
+#define I2S_NEON_ROW(xr, acc) do { \
+            const uint8x16_t lo = vld1q_u8((xr) + off); \
+            const uint8x16_t hi = vld1q_u8((xr) + off + 16); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vshrq_n_u8(lo, 6)), y0); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vshrq_n_u8(hi, 6)), y1); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(lo, 4), mask)), y2); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(hi, 4), mask)), y3); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(lo, 2), mask)), y4); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(hi, 2), mask)), y5); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vandq_u8(lo, mask)), y6); \
+            (acc) = vdotq_s32((acc), vreinterpretq_s8_u8(vandq_u8(hi, mask)), y7); \
+        } while (0)
+
+            I2S_NEON_ROW(xr0, acc0);
+            I2S_NEON_ROW(xr1, acc1);
+            I2S_NEON_ROW(xr2, acc2);
+            I2S_NEON_ROW(xr3, acc3);
+#undef I2S_NEON_ROW
+        }
+        s[row + 0] = (float)vaddvq_s32(acc0);
+        s[row + 1] = (float)vaddvq_s32(acc1);
+        s[row + 2] = (float)vaddvq_s32(acc2);
+        s[row + 3] = (float)vaddvq_s32(acc3);
+    }
+
+    for (; row < nrc; row++) {
+        const uint8_t * xr = x + (size_t)row * row_bytes;
+        int32x4_t acc = vdupq_n_s32(0);
+        for (int b = 0; b < nb128; b++) {
+            const uint8_t * px = xr + b * 32;
+            const int8_t  * py = y  + b * 128;
+            const uint8x16_t lo = vld1q_u8(px);
+            const uint8x16_t hi = vld1q_u8(px + 16);
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vshrq_n_u8(lo, 6)), vld1q_s8(py +   0));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vshrq_n_u8(hi, 6)), vld1q_s8(py +  16));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(lo, 4), mask)), vld1q_s8(py +  32));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(hi, 4), mask)), vld1q_s8(py +  48));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(lo, 2), mask)), vld1q_s8(py +  64));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(hi, 2), mask)), vld1q_s8(py +  80));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(lo, mask)), vld1q_s8(py +  96));
+            acc = vdotq_s32(acc, vreinterpretq_s8_u8(vandq_u8(hi, mask)), vld1q_s8(py + 112));
+        }
+        s[row] = (float)vaddvq_s32(acc);
+    }
+#else
+    // Corrected scalar fallback matching 128-element stride-32 I2_S layout & {0,1,2} unsigned codes
+    const uint8_t * x = (const uint8_t *)vx;
+    const int8_t  * y = (const int8_t *)vy;
+    const int nb128 = n / 128;
+    const size_t row_bytes = (size_t)bx / 4;
     for (int row = 0; row < nrc; row++) {
+        const uint8_t * xr = x + (size_t)row * row_bytes;
         int32_t sum = 0;
-        for (int i = 0; i < n; i++) {
-            int byte_idx = i / 4;
-            int bit_pos = 6 - 2 * (i % 4);
-            int w = map2bit[(x[row * (n/4) + byte_idx] >> bit_pos) & 0x03];
-            sum += w * y[i];
+        for (int b = 0; b < nb128; b++) {
+            const uint8_t * px = xr + b * 32;
+            const int8_t  * py = y  + b * 128;
+            for (int gp = 0; gp < 32; gp++) {
+                uint8_t byte = px[gp];
+                sum += ((byte >> 6) & 3) * py[0*32 + gp];
+                sum += ((byte >> 4) & 3) * py[1*32 + gp];
+                sum += ((byte >> 2) & 3) * py[2*32 + gp];
+                sum += ((byte >> 0) & 3) * py[3*32 + gp];
+            }
         }
         s[row] = (float)sum;
     }
