@@ -30,7 +30,8 @@ void ggml_gemv_i2_i8_s(int n, float * GGML_RESTRICT s, size_t bs, const void * G
 #else
     const int64_t blck_0 = 16;
     for (int64_t iir0 = 0; iir0 < nc; iir0 += blck_0) {
-        ggml_vec_dot_i2_i8_s(n, s + iir0, 1, (const uint8_t *)vx + iir0 * n / 4, n, vy, 0, blck_0);
+        int64_t cur = (iir0 + blck_0 <= nc) ? blck_0 : (nc - iir0);
+        ggml_vec_dot_i2_i8_s(n, s + iir0, 1, (const uint8_t *)vx + iir0 * n / 4, n, vy, 0, (int)cur);
     }
 #endif
 }
@@ -177,6 +178,79 @@ void ggml_gemm_i2_i8_s(int n, float * GGML_RESTRICT s, size_t bs, const void * G
             ggml_vec_dot_i2_i8_s(n, s + c * bs + r, 1,
                 (const uint8_t *)vx + r * a_row_bytes, n,
                 (const int8_t *)vy + c * n, 0, 1);
+        }
+    }
+#elif defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
+    // ARMv8 NEON + SDOT 4-row x 4-col GEMM (128-element stride-32 I2_S layout)
+    const uint8_t * x = (const uint8_t *)vx;
+    const int8_t  * y = (const int8_t *)vy;
+    const int64_t a_row_bytes = n / 4;
+    const int64_t nb128 = n / 128;
+    const uint8x16_t mask = vdupq_n_u8(0x03);
+
+    int64_t r = 0;
+    for (; r + 4 <= nc; r += 4) {
+        const uint8_t * a0 = x + (r + 0) * a_row_bytes;
+        const uint8_t * a1 = x + (r + 1) * a_row_bytes;
+        const uint8_t * a2 = x + (r + 2) * a_row_bytes;
+        const uint8_t * a3 = x + (r + 3) * a_row_bytes;
+
+        int64_t c = 0;
+        for (; c + 4 <= nr; c += 4) {
+            const int8_t * b0 = y + (c + 0) * n;
+            const int8_t * b1 = y + (c + 1) * n;
+            const int8_t * b2 = y + (c + 2) * n;
+            const int8_t * b3 = y + (c + 3) * n;
+
+            int32x4_t acc[4][4];
+            for (int i = 0; i < 4; i++)
+                for (int j = 0; j < 4; j++)
+                    acc[i][j] = vdupq_n_s32(0);
+
+            for (int64_t bl = 0; bl < nb128; bl++) {
+                const int64_t a_off = bl * 32;
+                const int64_t b_off = bl * 128;
+                const uint8_t * aptrs[4] = { a0 + a_off, a1 + a_off, a2 + a_off, a3 + a_off };
+                const int8_t  * bptrs[4] = { b0 + b_off, b1 + b_off, b2 + b_off, b3 + b_off };
+
+                // Unpack 4 weight rows once and multiply against 4 activation columns
+                for (int i = 0; i < 4; i++) {
+                    const uint8x16_t lo = vld1q_u8(aptrs[i]);
+                    const uint8x16_t hi = vld1q_u8(aptrs[i] + 16);
+                    const int8x16_t q0 = vreinterpretq_s8_u8(vshrq_n_u8(lo, 6));
+                    const int8x16_t q1 = vreinterpretq_s8_u8(vshrq_n_u8(hi, 6));
+                    const int8x16_t q2 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(lo, 4), mask));
+                    const int8x16_t q3 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(hi, 4), mask));
+                    const int8x16_t q4 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(lo, 2), mask));
+                    const int8x16_t q5 = vreinterpretq_s8_u8(vandq_u8(vshrq_n_u8(hi, 2), mask));
+                    const int8x16_t q6 = vreinterpretq_s8_u8(vandq_u8(lo, mask));
+                    const int8x16_t q7 = vreinterpretq_s8_u8(vandq_u8(hi, mask));
+                    for (int j = 0; j < 4; j++) {
+                        const int8_t * py = bptrs[j];
+                        int32x4_t a = acc[i][j];
+                        a = vdotq_s32(a, q0, vld1q_s8(py +   0));
+                        a = vdotq_s32(a, q1, vld1q_s8(py +  16));
+                        a = vdotq_s32(a, q2, vld1q_s8(py +  32));
+                        a = vdotq_s32(a, q3, vld1q_s8(py +  48));
+                        a = vdotq_s32(a, q4, vld1q_s8(py +  64));
+                        a = vdotq_s32(a, q5, vld1q_s8(py +  80));
+                        a = vdotq_s32(a, q6, vld1q_s8(py +  96));
+                        a = vdotq_s32(a, q7, vld1q_s8(py + 112));
+                        acc[i][j] = a;
+                    }
+                }
+            }
+            for (int j = 0; j < 4; j++)
+                for (int i = 0; i < 4; i++)
+                    s[(c + j) * bs + (r + i)] = (float)vaddvq_s32(acc[i][j]);
+        }
+        for (; c < nr; c++) {
+            ggml_vec_dot_i2_i8_s(n, s + c * bs + r, 1, x + r * a_row_bytes, n, y + c * n, 0, 4);
+        }
+    }
+    for (; r < nc; r++) {
+        for (int64_t c = 0; c < nr; c++) {
+            ggml_vec_dot_i2_i8_s(n, s + c * bs + r, 1, x + r * a_row_bytes, n, y + c * n, 0, 1);
         }
     }
 #else
