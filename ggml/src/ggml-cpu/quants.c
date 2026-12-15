@@ -1375,9 +1375,11 @@ size_t quantize_i2_s(const float * src, void * dst, int64_t nrow, int64_t n_per_
         } else {
             val = ((double)src[i] * max > 0) ? 2 : 0; // maps to +1 or -1
         }
-        int byte_idx = i / 4;
-        int bit_pos = 6 - 2 * (i % 4);
-        q[byte_idx] |= (val << bit_pos);
+        // same 128-wide interleaved layout the readers use: byte p of a block holds p, p+32, p+64, p+96
+        int64_t blk = i / 128;
+        int     grp = (int)((i % 128) / 32);
+        int     pos = (int)(i % 32);
+        q[blk * 32 + pos] |= (val << (6 - 2 * grp));
     }
 
     float * scale_ptr = (float *)(q + n / 4);
@@ -1490,14 +1492,13 @@ static void ggml_vec_dot_i2_i8_s_1x1(int n, float * s, size_t bs, const void * v
     // Scalar fallback
     const uint8_t * x = (const uint8_t *)vx;
     const int8_t * y  = (const int8_t *)vy;
-    static const int map2bit[4] = { -1, 0, 1, 0 };
+    // match the simd path: return sum((w+1)*y), the caller subtracts act_sums
     for (int row = 0; row < nrc; row++) {
         int32_t sum = 0;
+        const uint8_t * xr = x + row * (bx / 4);
         for (int i = 0; i < n; i++) {
-            int byte_idx = i / 4;
-            int bit_pos = 6 - 2 * (i % 4);
-            int w = map2bit[(x[row * (n/4) + byte_idx] >> bit_pos) & 0x03];
-            sum += w * y[i];
+            int c = (xr[(i / 128) * 32 + (i % 32)] >> (6 - 2 * ((i % 128) / 32))) & 0x03;
+            sum += c * y[i];
         }
         s[row] = (float)sum;
     }
