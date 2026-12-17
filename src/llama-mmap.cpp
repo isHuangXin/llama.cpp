@@ -722,6 +722,11 @@ struct llama_mmap::impl {
         if (addr == MAP_FAILED) {
             throw std::runtime_error(format("mmap failed: %s", strerror(errno)));
         }
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+        if (file->size() >= 2 * 1024 * 1024) {
+            (void) madvise(addr, file->size(), MADV_HUGEPAGE);
+        }
+#endif
 
         // page-aligned madvise over [beg, end), clamped to the file
         auto advise = [&](size_t beg, size_t end, int advice, const char * name) {

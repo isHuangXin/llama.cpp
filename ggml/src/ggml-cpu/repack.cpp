@@ -5131,7 +5131,87 @@ static void quantize_row_q8_g128(const float * GGML_RESTRICT x, block_q8_g128 * 
 #endif
 }
 
-// out[a][0 .. 8*ng) = W[8*ng rows] . y[a], a < NA <= 4; w holds ng row groups of n / 128 blocks
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+// Multi-row-group register-blocked AVX-512 VNNI microkernel: processes MG weight groups (8*MG output rows)
+// x NA activation rows simultaneously so each vpermd broadcast on y is reused MG times (3x-4x) and each
+// unpacked weight vector W is reused NA times (4x-6x), eliminating FP-port vpermd contention on Zen 5
+// while keeping all MG*NA accumulators in ZMM registers (<= 18 accumulators -> zero spills).
+template <int MG, int NA>
+static inline void ggml_gemm_i2_g128_MGxN_block(
+        int nbk,
+        const block_i2_g128x8 * GGML_RESTRICT w,
+        int g0,
+        const block_q8_g128 * const * y,
+        float * const * out,
+        const __m512i m3,
+        const __m512i (&idx)[4]) {
+    const block_i2_g128x8 * wg[MG];
+    for (int m = 0; m < MG; m++) {
+        wg[m] = w + (int64_t) (g0 + m) * nbk;
+    }
+    alignas(64) float acc[MG][NA][8] = {};
+    for (int kb = 0; kb < nbk; kb++) {
+        for (int m = 0; m < MG; m++) {
+            const char * pf = (const char *) &wg[m][kb] + I2_G128_PF_DIST;
+            _mm_prefetch(pf +   0, _MM_HINT_T0);
+            _mm_prefetch(pf +  64, _MM_HINT_T0);
+            _mm_prefetch(pf + 128, _MM_HINT_T0);
+            _mm_prefetch(pf + 192, _MM_HINT_T0);
+            _mm_prefetch(pf + 256, _MM_HINT_T0);
+        }
+        __m512i iz[MG][NA];
+        for (int m = 0; m < MG; m++) {
+            for (int a = 0; a < NA; a++) {
+                iz[m][a] = _mm512_setzero_si512();
+            }
+        }
+        for (int b = 0; b < 4; b++) {
+            __m512i pz[MG];
+            for (int m = 0; m < MG; m++) {
+                pz[m] = _mm512_loadu_si512((const void *) (wg[m][kb].qs + 64 * b));
+            }
+            __m512i yz[NA];
+            for (int a = 0; a < NA; a++) {
+                yz[a] = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (y[a][kb].qs + 32 * b)));
+            }
+            for (int s = 0; s < 4; s++) {
+                __m512i W[MG];
+                for (int m = 0; m < MG; m++) {
+                    W[m] = (s == 0) ? _mm512_and_si512(pz[m], m3)
+                                    : _mm512_and_si512(_mm512_srli_epi16(pz[m], 2 * s), m3);
+                }
+                for (int a = 0; a < NA; a++) {
+                    const __m512i yv = _mm512_permutexvar_epi32(idx[s], yz[a]);
+                    for (int m = 0; m < MG; m++) {
+                        iz[m][a] = _mm512_dpbusd_epi32(iz[m][a], W[m], yv);
+                    }
+                }
+            }
+        }
+        __m256 dw[MG];
+        for (int m = 0; m < MG; m++) {
+            dw[m] = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) wg[m][kb].d)), 16));
+        }
+        for (int a = 0; a < NA; a++) {
+            const __m256i ys = _mm256_set1_epi32(y[a][kb].s);
+            const __m256  yd = _mm256_set1_ps(y[a][kb].d);
+            for (int m = 0; m < MG; m++) {
+                __m256i isum = _mm256_add_epi32(_mm512_castsi512_si256(iz[m][a]), _mm512_extracti64x4_epi64(iz[m][a], 1));
+                isum = _mm256_sub_epi32(isum, ys);
+                const __m256 prev = _mm256_load_ps(acc[m][a]);
+                _mm256_store_ps(acc[m][a], _mm256_fmadd_ps(_mm256_mul_ps(dw[m], yd), _mm256_cvtepi32_ps(isum), prev));
+            }
+        }
+    }
+    for (int m = 0; m < MG; m++) {
+        for (int a = 0; a < NA; a++) {
+            _mm256_storeu_ps(out[a] + 8 * (g0 + m), _mm256_load_ps(acc[m][a]));
+        }
+    }
+}
+#endif
+
+// out[a][0 .. 8*ng) = W[8*ng rows] . y[a], a < NA <= 6; w holds ng row groups of n / 128 blocks
 // NA is a template parameter so the per-row accumulators stay in registers
 template <int NA>
 static void ggml_gemm_i2_g128_8xN(int n, const block_i2_g128x8 * GGML_RESTRICT w, int ng,
@@ -5148,6 +5228,29 @@ static void ggml_gemm_i2_g128_8xN(int n, const block_i2_g128x8 * GGML_RESTRICT w
         _mm512_setr_epi32(2, 2, 2, 2, 2, 2, 2, 2, 6, 6, 6, 6, 6, 6, 6, 6),
         _mm512_setr_epi32(3, 3, 3, 3, 3, 3, 3, 3, 7, 7, 7, 7, 7, 7, 7, 7),
     };
+    if constexpr (NA >= 2) {
+        // Multi-group register blocking: 32xNA (MG=4) for NA=2..4, 24xNA (MG=3) for NA=5..6
+        constexpr int MG_MAIN = (NA <= 4) ? 4 : 3;
+        int g = 0;
+        for (; g + MG_MAIN <= ng; g += MG_MAIN) {
+            ggml_gemm_i2_g128_MGxN_block<MG_MAIN, NA>(nbk, w, g, y, out, m3, idx);
+        }
+        if constexpr (MG_MAIN >= 4) {
+            if (g + 3 <= ng) {
+                ggml_gemm_i2_g128_MGxN_block<3, NA>(nbk, w, g, y, out, m3, idx);
+                g += 3;
+            }
+        }
+        if (g + 2 <= ng) {
+            ggml_gemm_i2_g128_MGxN_block<2, NA>(nbk, w, g, y, out, m3, idx);
+            g += 2;
+        }
+        if (g < ng) {
+            ggml_gemm_i2_g128_MGxN_block<1, NA>(nbk, w, g, y, out, m3, idx);
+        }
+        return;
+    }
+    // NA == 1 (single-token decode): single sequential weight stream with 4 independent accumulators
     for (int g = 0; g < ng; g++) {
         const block_i2_g128x8 * wg = w + (int64_t) g * nbk;
         __m256 acc[NA];
@@ -5156,45 +5259,41 @@ static void ggml_gemm_i2_g128_8xN(int n, const block_i2_g128x8 * GGML_RESTRICT w
         }
         for (int kb = 0; kb < nbk; kb++) {
             const block_i2_g128x8 & x = wg[kb];
-            // weights stream from memory once: prefetch ahead (row groups are contiguous)
+            // weights stream across random MoE experts per layer: software prefetch hides cold-start DRAM latency
             for (int l = 0; l < (int) sizeof(block_i2_g128x8); l += 64) {
                 _mm_prefetch((const char *) &x + I2_G128_PF_DIST + l, _MM_HINT_T0);
             }
-            // NC independent accumulators per activation row hide the dpbusd latency
-            constexpr int NC = 4 / NA;
-            __m512i izc[NA][NC];
-            for (int a = 0; a < na; a++) {
-                for (int c = 0; c < NC; c++) {
-                    izc[a][c] = _mm512_setzero_si512();
-                }
-            }
-            for (int b = 0; b < 4; b++) {
-                const __m512i pz = _mm512_loadu_si512((const void *) (x.qs + 64 * b));
-                const __m512i W[4] = {
-                    _mm512_and_si512(pz, m3), _mm512_and_si512(_mm512_srli_epi16(pz, 2), m3),
-                    _mm512_and_si512(_mm512_srli_epi16(pz, 4), m3), _mm512_and_si512(_mm512_srli_epi16(pz, 6), m3),
-                };
+            {
+                constexpr int NC = 4;
+                __m512i izc[NA][NC];
                 for (int a = 0; a < na; a++) {
-                    const __m512i yz = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (y[a][kb].qs + 32 * b)));
-                    for (int s = 0; s < 4; s++) {
-                        izc[a][s % NC] = _mm512_dpbusd_epi32(izc[a][s % NC], W[s], _mm512_permutexvar_epi32(idx[s], yz));
+                    for (int c = 0; c < NC; c++) {
+                        izc[a][c] = _mm512_setzero_si512();
                     }
                 }
-            }
-            __m512i iz[NA];
-            for (int a = 0; a < na; a++) {
-                iz[a] = izc[a][0];
-                for (int c = 1; c < NC; c++) {
-                    iz[a] = _mm512_add_epi32(iz[a], izc[a][c]);
+                for (int b = 0; b < 4; b++) {
+                    const __m512i pz = _mm512_loadu_si512((const void *) (x.qs + 64 * b));
+                    const __m512i W[4] = {
+                        _mm512_and_si512(pz, m3), _mm512_and_si512(_mm512_srli_epi16(pz, 2), m3),
+                        _mm512_and_si512(_mm512_srli_epi16(pz, 4), m3), _mm512_and_si512(_mm512_srli_epi16(pz, 6), m3),
+                    };
+                    for (int a = 0; a < na; a++) {
+                        const __m512i yz = _mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *) (y[a][kb].qs + 32 * b)));
+                        for (int s = 0; s < 4; s++) {
+                            izc[a][s % NC] = _mm512_dpbusd_epi32(izc[a][s % NC], W[s], _mm512_permutexvar_epi32(idx[s], yz));
+                        }
+                    }
                 }
-            }
-            // bf16 -> f32 is a 16-bit left shift
-            const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) x.d)), 16));
-            for (int a = 0; a < na; a++) {
-                // codes are q + 1, so subtract the activation sum once per group
-                __m256i isum = _mm256_add_epi32(_mm512_castsi512_si256(iz[a]), _mm512_extracti64x4_epi64(iz[a], 1));
-                isum = _mm256_sub_epi32(isum, _mm256_set1_epi32(y[a][kb].s));
-                acc[a] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_set1_ps(y[a][kb].d)), _mm256_cvtepi32_ps(isum), acc[a]);
+                const __m256 dw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) x.d)), 16));
+                for (int a = 0; a < na; a++) {
+                    __m512i iz = izc[a][0];
+                    for (int c = 1; c < NC; c++) {
+                        iz = _mm512_add_epi32(iz, izc[a][c]);
+                    }
+                    __m256i isum = _mm256_add_epi32(_mm512_castsi512_si256(iz), _mm512_extracti64x4_epi64(iz, 1));
+                    isum = _mm256_sub_epi32(isum, _mm256_set1_epi32(y[a][kb].s));
+                    acc[a] = _mm256_fmadd_ps(_mm256_mul_ps(dw, _mm256_set1_ps(y[a][kb].d)), _mm256_cvtepi32_ps(isum), acc[a]);
+                }
             }
         }
         for (int a = 0; a < na; a++) {
@@ -5267,6 +5366,17 @@ static void ggml_gemm_i2_g128_8xN(int n, const block_i2_g128x8 * GGML_RESTRICT w
 
 static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w, int ng,
                                   const block_q8_g128 * const * y, int na, float * const * out) {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+    GGML_ASSERT(n % QK_I2_G128 == 0 && na >= 1 && na <= 6);
+    switch (na) {
+        case 1:  ggml_gemm_i2_g128_8xN<1>(n, w, ng, y, out); break;
+        case 2:  ggml_gemm_i2_g128_8xN<2>(n, w, ng, y, out); break;
+        case 3:  ggml_gemm_i2_g128_8xN<3>(n, w, ng, y, out); break;
+        case 4:  ggml_gemm_i2_g128_8xN<4>(n, w, ng, y, out); break;
+        case 5:  ggml_gemm_i2_g128_8xN<5>(n, w, ng, y, out); break;
+        default: ggml_gemm_i2_g128_8xN<6>(n, w, ng, y, out); break;
+    }
+#else
     GGML_ASSERT(n % QK_I2_G128 == 0 && na >= 1 && na <= 4);
     switch (na) {
         case 1:  ggml_gemm_i2_g128_8xN<1>(n, w, ng, y, out); break;
@@ -5274,6 +5384,7 @@ static void ggml_gemm_i2_g128_8x4(int n, const block_i2_g128x8 * GGML_RESTRICT w
         case 3:  ggml_gemm_i2_g128_8xN<3>(n, w, ng, y, out); break;
         default: ggml_gemm_i2_g128_8xN<4>(n, w, ng, y, out); break;
     }
+#endif
 }
 
 // ---- AMX-INT8 path for I2_G128 with many activation rows (prefill) ----
@@ -5558,10 +5669,15 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
             return;
         }
         const block_i2_g128x8 * w = (const block_i2_g128x8 *) src0->data + g0 * nbk;
-        for (int64_t r = 0; r < nr1; r += 4) {
-            const int na = (int) MIN(4, nr1 - r);
-            const block_q8_g128 * y[4];
-            float *            out[4];
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+        constexpr int MAX_NA = 6;
+#else
+        constexpr int MAX_NA = 4;
+#endif
+        for (int64_t r = 0; r < nr1; r += MAX_NA) {
+            const int na = (int) MIN(MAX_NA, nr1 - r);
+            const block_q8_g128 * y[MAX_NA];
+            float *            out[MAX_NA];
             for (int a = 0; a < na; a++) {
                 const int64_t i11 = (r + a) % ne11;
                 const int64_t i12 = (r + a) / ne11;
@@ -5589,13 +5705,42 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
         // Single-token decode fast path: skip matrix_row_counts[n_as] scatter, 128-expert scan, and internal barrier
         if (ids->ne[1] == 1 && ne12 == 1 && nbk <= 32) {
             const int64_t ng = ne01 / 8;
+            block_q8_g128 y_local[32];
+            const bool shared_src1 = (ne11 == 1);
+            // Expert-major split when threads divide evenly across active experts (e.g. 16 threads / 8 experts = 2 threads/expert):
+            // each thread streams 1 contiguous expert slice (8x fewer random jumps/TLB misses, 8x fewer down-proj quantizations,
+            // zero cross-CCD output cache-line sharing).
+            if (n_ids > 0 && params->nth >= n_ids && (params->nth % n_ids == 0)) {
+                const int     tpe     = params->nth / n_ids;
+                const int32_t id      = params->ith / tpe;
+                const int     sub_ith = params->ith % tpe;
+                const int64_t g0      = sub_ith * ng / tpe;
+                const int64_t g1      = (sub_ith + 1) * ng / tpe;
+                if (g0 >= g1) {
+                    return;
+                }
+                const int32_t i02 = *(const int32_t *) ((const char *) ids->data + id * ids->nb[0]);
+                GGML_ASSERT(i02 == -1 || (i02 >= 0 && i02 < n_as));
+                float * out_ptr = (float *) ((char *) dst->data + id * nb1) + g0 * 8;
+                if (i02 == -1) {
+                    memset(out_ptr, 0, (size_t) (g1 - g0) * 8 * sizeof(float));
+                    return;
+                }
+                const float * s1 = shared_src1
+                    ? (const float *) src1->data
+                    : (const float *) ((const char *) src1->data + (id % ne11) * src1->nb[1]);
+                quantize_row_q8_g128(s1, y_local, ne10);
+                const block_q8_g128 * y[1]   = { y_local };
+                float               * out[1] = { out_ptr };
+                const block_i2_g128x8 * w = (const block_i2_g128x8 *) ((const char *) src0->data + i02 * nb02) + g0 * nbk;
+                ggml_gemm_i2_g128_8x4((int) ne00, w, (int) (g1 - g0), y, 1, out);
+                return;
+            }
             const int64_t g0 = params->ith * ng / params->nth;
             const int64_t g1 = (params->ith + 1) * ng / params->nth;
             if (g0 >= g1) {
                 return;
             }
-            block_q8_g128 y_local[32];
-            const bool shared_src1 = (ne11 == 1);
             if (shared_src1) {
                 quantize_row_q8_g128((const float *) src1->data, y_local, ne10);
             }
@@ -5694,10 +5839,15 @@ class tensor_traits_i2_g128 : public tensor_traits_base {
                 continue;
             }
             const block_i2_g128x8 * w = (const block_i2_g128x8 *) ((const char *) src0->data + cur_a * nb02) + g0 * nbk;
-            for (int64_t r = 0; r < cne1; r += 4) {
-                const int na = (int) MIN(4, cne1 - r);
-                const block_q8_g128 * y[4];
-                float *            out[4];
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VNNI__)
+            constexpr int MAX_NA = 6;
+#else
+            constexpr int MAX_NA = 4;
+#endif
+            for (int64_t r = 0; r < cne1; r += MAX_NA) {
+                const int na = (int) MIN(MAX_NA, cne1 - r);
+                const block_q8_g128 * y[MAX_NA];
+                float *            out[MAX_NA];
                 for (int a = 0; a < na; a++) {
                     const mmid_row_mapping m = matrix_rows[cur_a * ne12 + r + a];
                     y[a]   = (const block_q8_g128 *) (wdata + ((m.i1 % ne11) + m.i2 * ne11) * nbw1);

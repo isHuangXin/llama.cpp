@@ -29,6 +29,10 @@
 #include <sys/sysctl.h>
 #endif
 
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
 
 // backend buffer type
 
@@ -3008,6 +3012,18 @@ static ggml_backend_buffer_t ggml_backend_cpu_buffer_type_alloc_buffer(ggml_back
         GGML_LOG_ERROR("%s: failed to allocate buffer of size %zu\n", __func__, size);
         return NULL;
     }
+
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+    // Enable 2 MiB Transparent Huge Pages for large CPU weight / repack / compute buffers (>= 2 MiB)
+    // to dramatically reduce TLB and hypervisor EPT page-walk overhead when streaming GB-scale models.
+    if (size >= 2 * 1024 * 1024) {
+        const uintptr_t p0 = ((uintptr_t) data + 4095u) & ~(uintptr_t) 4095u;
+        const uintptr_t p1 = ((uintptr_t) data + size) & ~(uintptr_t) 4095u;
+        if (p1 > p0) {
+            (void) madvise((void *) p0, p1 - p0, MADV_HUGEPAGE);
+        }
+    }
+#endif
 
     return ggml_backend_buffer_init(buft, ggml_backend_cpu_buffer_i, data, size);
 }

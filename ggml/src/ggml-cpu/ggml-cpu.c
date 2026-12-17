@@ -1344,7 +1344,14 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                 //}
 
-                for (int64_t ir0 = iir0; ir0 < iir0 + blck_0_split && ir0 < ir0_end_split; ++ir0) {
+                int64_t ir0 = iir0;
+                const int64_t ir0_lim = MIN(iir0 + blck_0_split, ir0_end_split);
+                if (type == GGML_TYPE_I8_G128 && num_rows_per_vec_dot == 1) {
+                    for (; ir0 + 4 <= ir0_lim; ir0 += 4) {
+                        ggml_vec_dot_i8_g128_f32_4rows(ne00, &tmp[ir0 - iir0], src0_row + ir0 * nb01, nb01, (const float *) src1_col);
+                    }
+                }
+                for (; ir0 < ir0_lim; ++ir0) {
                     vec_dot(ne00, &tmp[(ir0 - iir0) * num_rows_per_vec_dot], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 * nr0_split : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                 }
 
