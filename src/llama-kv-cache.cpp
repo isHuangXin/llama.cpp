@@ -2765,14 +2765,14 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
         const uint64_t k_size_row = ggml_row_size(k->type, n_embd_k_gqa);
         io.write(&k_size_row, sizeof(k_size_row));
 
-        // Read each range of cells of k_size length and write out
+        // Read each range of cells of k_size length and write out (head-outer so wrapped SWA ranges deserialize cleanly)
         if (k_head_major) {
             const uint32_t n_head_kv   = hparams.n_head_kv(il);
             const size_t   k_size_head = ggml_row_size(k->type, hparams.n_embd_head_k(il));
             const size_t   kv_size     = cells.size();
-            for (const auto & range : cr.data) {
-                const size_t range_size = range.second - range.first;
-                for (uint32_t h = 0; h < n_head_kv; ++h) {
+            for (uint32_t h = 0; h < n_head_kv; ++h) {
+                for (const auto & range : cr.data) {
+                    const size_t range_size = range.second - range.first;
                     io.write_tensor(k, ((size_t) h * kv_size + range.first) * k_size_head, range_size * k_size_head);
                 }
             }
@@ -2804,14 +2804,14 @@ void llama_kv_cache::state_write_data(llama_io_write_i & io, const cell_ranges_t
             const uint64_t v_size_row = ggml_row_size(v->type, n_embd_v_gqa);
             io.write(&v_size_row, sizeof(v_size_row));
 
-            // Read each range of cells of v_size length and write out
+            // Read each range of cells of v_size length and write out (head-outer so wrapped SWA ranges deserialize cleanly)
             if (v_head_major) {
                 const uint32_t n_head_kv   = hparams.n_head_kv(il);
                 const size_t   v_size_head = ggml_row_size(v->type, hparams.n_embd_head_v(il));
                 const size_t   kv_size     = cells.size();
-                for (const auto & range : cr.data) {
-                    const size_t range_size = range.second - range.first;
-                    for (uint32_t h = 0; h < n_head_kv; ++h) {
+                for (uint32_t h = 0; h < n_head_kv; ++h) {
+                    for (const auto & range : cr.data) {
+                        const size_t range_size = range.second - range.first;
                         const size_t offset = ((size_t) h * kv_size + range.first) * v_size_head;
                         io.write_tensor(v, offset, range_size * v_size_head);
                     }
@@ -3130,8 +3130,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
             const uint32_t n_head_kv   = hparams.n_head_kv(il);
             const size_t   k_size_head = ggml_row_size(k->type, hparams.n_embd_head_k(il));
             const size_t   kv_size     = cells.size();
-            for (const auto & r : runs) {
-                for (uint32_t h = 0; h < n_head_kv; ++h) {
+            for (uint32_t h = 0; h < n_head_kv; ++h) {
+                for (const auto & r : runs) {
                     io.read_tensor(k, ((size_t) h * kv_size + r.from) * k_size_head, (size_t) (r.to - r.from) * k_size_head);
                 }
             }
@@ -3175,8 +3175,8 @@ bool llama_kv_cache::state_read_data(llama_io_read_i & io, uint32_t strm, uint32
                 const uint32_t n_head_kv   = hparams.n_head_kv(il);
                 const size_t   v_size_head = ggml_row_size(v->type, hparams.n_embd_head_v(il));
                 const size_t   kv_size     = cells.size();
-                for (const auto & r : runs) {
-                    for (uint32_t h = 0; h < n_head_kv; ++h) {
+                for (uint32_t h = 0; h < n_head_kv; ++h) {
+                    for (const auto & r : runs) {
                         const size_t offset = ((size_t) h * kv_size + r.from) * v_size_head;
                         io.read_tensor(v, offset, (size_t) (r.to - r.from) * v_size_head);
                     }

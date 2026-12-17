@@ -3092,10 +3092,32 @@ ggml_status llama_context::graph_compute(
     if (backend_cpu != nullptr) {
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
         auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
+        pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
+
+        // Speculative draft contexts (cparams.ctx_other != nullptr) often have no attached threadpool
+        // of their own, which causes ggml_graph_compute to spawn transient pthreads that contend with
+        // ctx_other's still-polling threadpool on the same CPU cores. Reuse ctx_other's threadpool
+        // when n_threads matches, or pause ctx_other's pool before spawning a different thread count.
+        if (tp == nullptr && cparams.ctx_other != nullptr) {
+            const llama_context * other = cparams.ctx_other;
+            ggml_threadpool_t other_tp = batched ? other->threadpool_batch : other->threadpool;
+            int other_nt = batched ? other->cparams.n_threads_batch : other->cparams.n_threads;
+            if (other_tp == nullptr) {
+                other_tp = other->threadpool;
+                other_nt = other->cparams.n_threads;
+            }
+            if (other_tp != nullptr) {
+                if (other_nt == n_threads) {
+                    tp = other_tp;
+                } else if (pause_fn != nullptr) {
+                    pause_fn(other_tp);
+                }
+            }
+        }
+
         if (set_threadpool_fn) {
             set_threadpool_fn(backend_cpu, tp);
         }
-        pause_fn = (decltype(ggml_threadpool_pause) *) ggml_backend_reg_get_proc_address(reg, "ggml_threadpool_pause");
     }
 
     // set the number of threads for all the backends

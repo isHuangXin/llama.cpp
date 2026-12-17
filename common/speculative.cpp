@@ -1466,6 +1466,33 @@ protected:
     }
 
 public:
+    bool get_state(llama_seq_id seq_id, std::vector<uint8_t> & data) const override {
+        if (!has_markov_context || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return false;
+        }
+        const size_t embd_bytes = ctx_rows * (size_t) n_embd_dec * sizeof(float);
+        const size_t pos_bytes  = ctx_rows * sizeof(llama_pos);
+        data.resize(embd_bytes + pos_bytes);
+        const size_t base_slot = (size_t) seq_id * ctx_rows;
+        std::memcpy(data.data(), ctx_embd.data() + base_slot * (size_t) n_embd_dec, embd_bytes);
+        std::memcpy(data.data() + embd_bytes, ctx_pos.data() + base_slot, pos_bytes);
+        return true;
+    }
+
+    void set_state(llama_seq_id seq_id, const std::vector<uint8_t> & data) override {
+        if (!has_markov_context || seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        const size_t embd_bytes = ctx_rows * (size_t) n_embd_dec * sizeof(float);
+        const size_t pos_bytes  = ctx_rows * sizeof(llama_pos);
+        if (data.size() != embd_bytes + pos_bytes) {
+            return;
+        }
+        const size_t base_slot = (size_t) seq_id * ctx_rows;
+        std::memcpy(ctx_embd.data() + base_slot * (size_t) n_embd_dec, data.data(), embd_bytes);
+        std::memcpy(ctx_pos.data() + base_slot, data.data() + embd_bytes, pos_bytes);
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // the markov context draws: reseed per request rather than per round, or two identical requests differ
         if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
